@@ -136,7 +136,7 @@ The login endpoint takes form fields, not JSON, and `username` is the email.
 In a second terminal, while `demo.sh` holds the first:
 
 ```bash
-./scripts/verify.sh
+./scripts/verify_demo.sh
 ```
 
 It logs in, calls every analytical endpoint and fails if any returns an error
@@ -243,11 +243,12 @@ Full field-by-field rules are in
 ## Where to watch the results
 
 - **Swagger UI**, [http://localhost:8000/try](http://localhost:8000/try):
-  every endpoint below, with "Try it out".
+  every endpoint below, with "Try it out". The same reference to read is at
+  [http://localhost:8000/documentation](http://localhost:8000/documentation).
 - **Metabase**, URL printed by `demo.sh`: 12 SQL cards over the same facts the
   API reads, added by hand into 3 suggested dashboards (setup notes in
   [`metabase/README.md`](metabase/README.md)).
-- **`./scripts/verify.sh`**: proves both of the above are actually answering
+- **`./scripts/verify_demo.sh`**: proves both of the above are actually answering
   with data.
 
 | Endpoint prefix | What it answers |

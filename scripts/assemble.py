@@ -6,6 +6,7 @@ so that relative paths (configuration/, certificates/) inside each service's
 docker-compose.yml resolve correctly.
 """
 
+import argparse
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ from typing import Any
 REPO_URL = "https://github.com/xrhstosmour/containers.git"
 # Pin to a specific commit instead of floating on the default branch tip.
 # Bump this deliberately when the containers repo needs to be updated.
-REPO_COMMIT = "8aa9d2d33938f80c11afc02005f2938233fd5dc3"
+REPO_COMMIT = "3219277cf2d08843682131b1020efcdf15549034"
 
 
 def cache_directory() -> str:
@@ -64,6 +65,32 @@ def cache_is_current(path: str) -> bool:
     )
     return result.returncode == 0 and result.stdout.strip() == REPO_COMMIT
 
+
+
+def sibling_includes_pin(path: str) -> bool:
+    """Report whether a local containers checkout includes `REPO_COMMIT`.
+
+    A checkout beside the project is used in place of the pinned clone, so
+    unpushed containers work can be tried out. One that is behind the pin
+    silently vendored older services, downgraded images included. Ahead of
+    the pin, or on it, is fine. Nothing in the checkout is changed.
+
+    Args:
+        path: Directory to check.
+
+    Returns:
+        True when `path` is a git checkout whose HEAD contains `REPO_COMMIT`.
+    """
+    if not os.path.isdir(os.path.join(path, ".git")):
+        return False
+
+    result = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", REPO_COMMIT, "HEAD"],
+        cwd=path,
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0
 
 # Matched against the vendored compose files to namespace them per project.
 # Anchored and quote-aware so they only ever touch the exact keys intended.
@@ -175,7 +202,9 @@ MAP = {
     "mailpit": "email/mailpit",
     "redis_commander": "databases/manage/redis_commander",
     "flower": "monitoring/workers/flower",
-    "minio": "storage/minio",
+    "seaweedfs": "storage/seaweedfs",
+    "website": "web/static/nginx",
+    "tiles": "web/maps/tiles",
 }
 
 
@@ -354,6 +383,57 @@ def store_traefik_dashboard_password(password: str) -> None:
         else:
             lines.append(f"{TRAEFIK_PASSWORD_KEY}={password}")
         Path(path).write_text("\n".join(lines) + "\n")
+        return
+
+
+def write_certificate_path(containers_directory: str) -> None:
+    """Write `SSL_CERTIFICATE_PATH` so Python's ssl module trusts the self-signed CA.
+
+    Args:
+        containers_directory: Directory the services are vendored into.
+    """
+    certs_env = os.path.join(containers_directory, ".certificates")
+    ca_cert = os.path.abspath(
+        os.path.join(
+            containers_directory, MAP["rabbitmq"], "certificates", "ca_certificate.pem"
+        )
+    )
+    with open(certs_env, "w") as f:
+        f.write(f"SSL_CERTIFICATE_PATH={ca_cert}\n")
+    print(f"  Wrote {certs_env}")
+
+
+def copy_certificate_to_flower(containers_directory: str) -> None:
+    """Copy the `RabbitMQ` CA to Flower so it can trust the broker over TLS.
+
+    Args:
+        containers_directory: Directory the services are vendored into.
+    """
+    rabbit_cert = os.path.join(
+        containers_directory, MAP["rabbitmq"], "certificates", "ca_certificate.pem"
+    )
+    flower_cert_dir = os.path.join(containers_directory, MAP["flower"], "certificates")
+    if os.path.isfile(rabbit_cert):
+        os.makedirs(flower_cert_dir, exist_ok=True)
+        shutil.copy2(rabbit_cert, os.path.join(flower_cert_dir, "ca_certificate.pem"))
+        print("  Copied RabbitMQ CA cert to Flower")
+
+
+def generate_broker_certificates() -> None:
+    """Generate only the `RabbitMQ` certificates, touching nothing else.
+
+    Used by `setup.sh` on a fresh clone, where the full run would copy every
+    vendored service over local edits and regenerate the `Traefik` secrets.
+    """
+    containers_directory = "containers"
+    certificate_directory = os.path.join(
+        containers_directory, MAP["rabbitmq"], "certificates"
+    )
+    os.makedirs(certificate_directory, exist_ok=True)
+    generate_certs(certificate_directory, read_project_slug())
+    if os.path.isdir(os.path.join(containers_directory, MAP["flower"])):
+        copy_certificate_to_flower(containers_directory)
+    write_certificate_path(containers_directory)
 
 
 def main() -> None:
@@ -361,11 +441,18 @@ def main() -> None:
     services = read_services(containers_directory)
     project_slug = read_project_slug()
 
-    # Find the containers repo: check adjacent path first, then the per-user
-    # cache, then clone fresh if neither is usable.
+    # Find the containers repo: an adjacent checkout that includes the pin
+    # first, then the per-user cache, then clone fresh if neither is usable.
     cache = cache_directory()
     containers_root = os.path.abspath("../containers")
-    if os.path.isdir(containers_root):
+    adjacent = os.path.isdir(containers_root)
+    if adjacent and not sibling_includes_pin(containers_root):
+        print(
+            f"Warning: {containers_root} does not include {REPO_COMMIT[:7]}, "
+            "using the pinned commit instead. Pull it to use it again."
+        )
+        adjacent = False
+    if adjacent:
         print(f"Using containers repo at {containers_root}")
     elif cache_is_current(cache):
         print(f"Using cached containers repo at {cache}")
@@ -465,32 +552,11 @@ def main() -> None:
         if os.path.basename(root) == "certificates":
             generate_certs(root, project_slug)
 
-    # Propagate the RabbitMQ CA cert to Flower so it can trust the broker over TLS.
     # Must run after generate_certs() so ca_certificate.pem actually exists.
     if "flower" in services:
-        rabbit_cert = os.path.join(
-            containers_directory, MAP["rabbitmq"], "certificates", "ca_certificate.pem"
-        )
-        flower_cert_dir = os.path.join(
-            containers_directory, MAP["flower"], "certificates"
-        )
-        if os.path.isfile(rabbit_cert):
-            os.makedirs(flower_cert_dir, exist_ok=True)
-            shutil.copy2(
-                rabbit_cert, os.path.join(flower_cert_dir, "ca_certificate.pem")
-            )
-            print("  Copied RabbitMQ CA cert to Flower")
+        copy_certificate_to_flower(containers_directory)
 
-    # Write SSL_CERTIFICATE_PATH so Python's ssl module trusts the self-signed CA.
-    certs_env = os.path.join(containers_directory, ".certificates")
-    ca_cert = os.path.abspath(
-        os.path.join(
-            containers_directory, MAP["rabbitmq"], "certificates", "ca_certificate.pem"
-        )
-    )
-    with open(certs_env, "w") as f:
-        f.write(f"SSL_CERTIFICATE_PATH={ca_cert}\n")
-    print(f"  Wrote {certs_env}")
+    write_certificate_path(containers_directory)
 
     # The cache is kept so subsequent runs of assemble.py within the same
     # copier update reuse it instead of cloning again. It is validated
@@ -501,4 +567,13 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Vendor the containers repo.")
+    parser.add_argument(
+        "--certificates-only",
+        action="store_true",
+        help="generate only the RabbitMQ certificates, touching nothing else",
+    )
+    if parser.parse_args().certificates_only:
+        generate_broker_certificates()
+    else:
+        main()

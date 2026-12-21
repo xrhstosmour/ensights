@@ -25,6 +25,33 @@ def _assemble() -> ModuleType:
     return module
 
 
+def _throwaway_repository(message: str) -> tuple[list[str], ...]:
+    """The commands that make a one-commit repository to inspect.
+
+    `commit.gpgsign` is turned off explicitly. A developer who signs every
+    commit has it on globally, and it applies inside `tmp_path` like
+    anywhere else, so without this these commits go through a signing
+    agent: they fail outright when the key is locked, and intermittently
+    under `pytest-xdist` when ten workers reach for it at once. Nothing
+    here is about signing, and the suite must not depend on a machine's
+    signing setup.
+
+    Args:
+        message: The commit subject, which the caller asserts nothing
+            about beyond it existing.
+
+    Returns:
+        The commands, in the order they must run.
+    """
+    return (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "test"],
+        ["git", "config", "commit.gpgsign", "false"],
+        ["git", "commit", "-q", "--allow-empty", "-m", message],
+    )
+
+
 class TestCacheIsPerUser:
     """A fixed path under `/tmp` is not somewhere to trust code from.
 
@@ -124,12 +151,7 @@ class TestCacheIsVerified:
         """
         stale = tmp_path / "containers"
         stale.mkdir()
-        for command in (
-            ["git", "init", "-q"],
-            ["git", "config", "user.email", "test@example.com"],
-            ["git", "config", "user.name", "test"],
-            ["git", "commit", "-q", "--allow-empty", "-m", "not the pinned commit"],
-        ):
+        for command in _throwaway_repository("not the pinned commit"):
             subprocess.run(command, cwd=stale, check=True)
 
         assert _assemble().cache_is_current(str(stale)) is False
@@ -145,12 +167,7 @@ class TestCacheIsVerified:
         """
         current = tmp_path / "containers"
         current.mkdir()
-        for command in (
-            ["git", "init", "-q"],
-            ["git", "config", "user.email", "test@example.com"],
-            ["git", "config", "user.name", "test"],
-            ["git", "commit", "-q", "--allow-empty", "-m", "the pinned commit"],
-        ):
+        for command in _throwaway_repository("the pinned commit"):
             subprocess.run(command, cwd=current, check=True)
 
         head = subprocess.run(
@@ -165,3 +182,70 @@ class TestCacheIsVerified:
         monkeypatch.setattr(module, "REPO_COMMIT", head)
 
         assert module.cache_is_current(str(current)) is True
+
+
+def _head(path: Path) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=path,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _two_commits(path: Path) -> tuple[str, str]:
+    """A checkout with two commits, returning both, oldest first.
+
+    Args:
+        path: Directory to make the checkout in.
+
+    Returns:
+        The first commit and the second, which HEAD is on.
+    """
+    path.mkdir()
+    for command in _throwaway_repository("first"):
+        subprocess.run(command, cwd=path, check=True)
+    first = _head(path)
+    subprocess.run(
+        ["git", "commit", "-q", "--allow-empty", "-m", "second"],
+        cwd=path,
+        check=True,
+    )
+    return first, _head(path)
+
+
+class TestAdjacentCheckoutIsVerified:
+    """A checkout beside the project is used only if it includes the pin."""
+
+    def test_a_directory_that_is_not_a_checkout_is_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        copied = tmp_path / "containers"
+        copied.mkdir()
+
+        assert _assemble().sibling_includes_pin(str(copied)) is False
+
+    def test_a_checkout_behind_the_pin_is_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        checkout = tmp_path / "containers"
+        first, second = _two_commits(checkout)
+        subprocess.run(["git", "checkout", "-q", first], cwd=checkout, check=True)
+        module = _assemble()
+        monkeypatch.setattr(module, "REPO_COMMIT", second)
+
+        assert module.sibling_includes_pin(str(checkout)) is False
+
+    @pytest.mark.parametrize("pinned", ["first", "second"])
+    def test_a_checkout_on_or_ahead_of_the_pin_is_accepted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned: str
+    ) -> None:
+        checkout = tmp_path / "containers"
+        first, second = _two_commits(checkout)
+        module = _assemble()
+        monkeypatch.setattr(
+            module, "REPO_COMMIT", first if pinned == "first" else second
+        )
+
+        assert module.sibling_includes_pin(str(checkout)) is True

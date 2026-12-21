@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run the development server.
+# Usage: ./scripts/start.sh             # the API on the default port
+#        ./scripts/start.sh --port 8000 # somewhere other than the default
+#
+# `setup.sh` is what prepares a machine. This only brings the stack up and
+# serves, so it is safe to run every day and cheap to restart.
+
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$PROJECT_DIR"
+
+PORT=8000
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --port) PORT="$2"; shift 2 ;;
+        *) echo "Unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+if [ ! -f .env ]; then
+    echo "No .env found. Run ./scripts/setup.sh first." >&2
+    exit 1
+fi
+
+# Read the one value this script needs rather than sourcing `.env`. Sourcing
+# runs it as shell code, so an unquoted value with a space, a full name like
+# `Jane Doe`, ran its second word as a command and stopped here. Compose and
+# the app read `.env` themselves.
+POSTGRESQL_USER="$(grep "^POSTGRESQL_USER=" .env | head -1 | cut -d= -f2- | tr -d '"' || true)"
+RABBITMQ_PORT="$(grep "^RABBITMQ_PORT=" .env | head -1 | cut -d= -f2- | tr -d '"' || true)"
+RABBITMQ_PASSWORD="$(grep "^RABBITMQ_PASSWORD=" .env | head -1 | cut -d= -f2- | tr -d '"' || true)"
+
+# RabbitMQ is the Celery broker, and it refuses to start without a password
+# or the TLS certificates `setup.sh` generates. Say so here rather than letting
+# the container crash and every dispatch fail later. The value is never printed.
+RABBITMQ_CA_CERTIFICATE="containers/distribute/brokers/rabbitmq/certificates/ca_certificate.pem"
+if [ -z "${RABBITMQ_PASSWORD}" ]; then
+    echo "RABBITMQ_PASSWORD is empty in .env. Run ./scripts/setup.sh first." >&2
+    exit 1
+fi
+if [ ! -f "${RABBITMQ_CA_CERTIFICATE}" ]; then
+    echo "${RABBITMQ_CA_CERTIFICATE} is missing. Run ./scripts/setup.sh first." >&2
+    exit 1
+fi
+
+# The compose service names only resolve inside the Docker network. From the
+# host, reach the published ports on loopback instead. The app reads
+# `POSTGRESQL_SERVER`, `POSTGRESQL_HOST` is what other containers dial.
+export POSTGRESQL_SERVER=127.0.0.1
+export POSTGRESQL_HOST=127.0.0.1
+export REDIS_HOST=127.0.0.1
+export RABBITMQ_HOST=127.0.0.1
+
+echo "Starting services..."
+docker compose -f docker-compose.yml up -d postgresql redis rabbitmq
+
+echo "Waiting for PostgreSQL..."
+for _ in $(seq 1 30); do
+    if docker compose -f docker-compose.yml exec -T postgresql \
+        pg_isready -q -U "${POSTGRESQL_USER}" 2>/dev/null; then
+        break
+    fi
+    sleep 1
+done
+
+# Without the broker every `.delay()` on the request path retries and then
+# fails, so a signup is slow and its email is never queued. Stop here instead.
+echo "Waiting for RabbitMQ..."
+rabbitmq_healthy=false
+for _ in $(seq 1 60); do
+    if [ "$(docker compose -f docker-compose.yml ps --format '{{.Health}}' rabbitmq 2>/dev/null)" = "healthy" ]; then
+        rabbitmq_healthy=true
+        break
+    fi
+    sleep 2
+done
+if [ "${rabbitmq_healthy}" != "true" ]; then
+    echo "RabbitMQ did not become healthy in 120 seconds." >&2
+    echo "See: docker compose -f docker-compose.yml logs rabbitmq" >&2
+    exit 1
+fi
+
+# The compose healthcheck only pings the node. Check the AMQPS listener answers
+# a TLS handshake that the CA verifies, so a bad certificate setup fails here
+# and not on the first dispatch.
+if command -v openssl >/dev/null 2>&1; then
+    if ! openssl s_client -connect "127.0.0.1:${RABBITMQ_PORT:-5672}" \
+        -CAfile "${RABBITMQ_CA_CERTIFICATE}" -verify_return_error \
+        </dev/null >/dev/null 2>&1; then
+        echo "RabbitMQ is healthy but its AMQPS listener failed a TLS handshake with the CA certificate." >&2
+        echo "See: docker compose -f docker-compose.yml logs rabbitmq" >&2
+        exit 1
+    fi
+else
+    echo "openssl not found, skipping the RabbitMQ TLS handshake check."
+fi
+
+# `setup.sh` already migrated, but a branch switch adds revisions without
+# needing the whole machine prepared again, and this is a no-op when there
+# is nothing to apply.
+echo "Applying migrations..."
+uv run alembic upgrade head
+
+# `setup.sh` seeds the system tenant every account belongs to, but a database
+# created since, a wiped volume or a fresh clone that only ran this script, has
+# none, and the first registration then fails with a 500 on `tenant_id`. The
+# seed only creates what is missing, so it is a no-op on a prepared database.
+echo "Seeding initial data..."
+uv run --env-file .env python app/initial_data.py
+
+echo "Starting the API on http://localhost:$PORT"
+echo "  Swagger  http://localhost:$PORT/try"
+echo "  ReDoc    http://localhost:$PORT/documentation"
+exec uv run fastapi dev --host 0.0.0.0 --port "$PORT"

@@ -1,0 +1,23 @@
+# Runs scripts/offsite_backup.sh once. Started nightly by backup.timer.
+#
+# A user unit of the login user that deploys, the one `scripts/deploy.sh`
+# copies the project to `~/ensights` for and that runs Docker,
+# rootless or through the docker group. Install with:
+#   mkdir -p ~/.config/systemd/user
+#   cp ~/ensights/deploy/backup.service ~/ensights/deploy/backup.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now backup.timer
+# The timer fires without anyone logged in only when the user lingers,
+# which a sudoer turns on once with `sudo loginctl enable-linger <user>`.
+# A failed run shows in `systemctl --user status backup.service` and in
+# `journalctl --user -u backup.service`.
+
+[Unit]
+Description=Ensights off-box backup
+# The user's rootless daemon, when there is one.
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ensights
+ExecStart=%h/ensights/scripts/offsite_backup.sh
