@@ -15,8 +15,8 @@ LEFT JOIN regions AS region ON region.id = "order".region_id
 WHERE item.deleted_at IS NULL
   AND "order".deleted_at IS NULL
   AND customer.deleted_at IS NULL
-  [[AND "order".ordered_at >= {{start}}]]
-  [[AND "order".ordered_at <  {{end}}]]
+  [[AND "order".ordered_at >= CAST({{start}} AS timestamp) AT TIME ZONE 'UTC']]
+  [[AND "order".ordered_at <  CAST({{end}} AS timestamp) AT TIME ZONE 'UTC']]
 GROUP BY customer.external_identifier, region.name
 ORDER BY "Revenue" DESC
 LIMIT 20;

@@ -96,8 +96,9 @@ Every timestamp column is rendered as ISO 8601 text, `2010-12-09T20:01:00.000`,
 by the same `TO_CHAR` call in each query. One format everywhere means a date
 reads the same on every card, in 24 hour time, and sorts chronologically,
 because ISO 8601 sorts correctly as text. The stored columns are
-`timestamp without time zone` holding UTC, so nothing is converted on the way
-out and no offset is shown that could be misread as local time. Date filtering
+`timestamp with time zone`, which PostgreSQL shows and buckets in the zone of
+the session reading it, so every query names UTC itself. A report time zone set
+in Metabase then never moves a sale into another day or month. Date filtering
 still works on the underlying column through the `[[AND ... {{start}}]]`
 clauses, which test the real timestamp rather than the formatted output. Naming them in SQL
 rather than in the Metabase interface means a re-created card comes back with

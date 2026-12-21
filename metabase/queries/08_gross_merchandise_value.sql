@@ -10,7 +10,7 @@
 WITH sales AS (
     SELECT
         TO_CHAR(
-            DATE_TRUNC('month', "order".ordered_at),
+            DATE_TRUNC('month', "order".ordered_at AT TIME ZONE 'UTC'),
             'YYYY-MM-DD"T"HH24:MI:SS.MS'
         )                                       AS period,
         COUNT(DISTINCT "order".id)              AS orders,
@@ -24,7 +24,7 @@ WITH sales AS (
 refunds AS (
     SELECT
         TO_CHAR(
-            DATE_TRUNC('month', product_return.returned_at),
+            DATE_TRUNC('month', product_return.returned_at AT TIME ZONE 'UTC'),
             'YYYY-MM-DD"T"HH24:MI:SS.MS'
         )                                               AS period,
         SUM(product_return.amount)                      AS refunds

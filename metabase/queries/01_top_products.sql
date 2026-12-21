@@ -15,8 +15,8 @@ JOIN orders   AS "order" ON "order".id = item.order_id
 WHERE item.deleted_at IS NULL
   AND product.deleted_at IS NULL
   AND "order".deleted_at IS NULL
-  [[AND "order".ordered_at >= {{start}}]]
-  [[AND "order".ordered_at <  {{end}}]]
+  [[AND "order".ordered_at >= CAST({{start}} AS timestamp) AT TIME ZONE 'UTC']]
+  [[AND "order".ordered_at <  CAST({{end}} AS timestamp) AT TIME ZONE 'UTC']]
 GROUP BY product.stock_code, product.description
 ORDER BY "Revenue" DESC
 LIMIT 20;

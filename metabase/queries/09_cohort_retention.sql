@@ -11,7 +11,7 @@ WITH activity AS (
     -- otherwise count here and not there.
     SELECT DISTINCT
         "order".customer_id,
-        DATE_TRUNC('month', "order".ordered_at) AS activity_month
+        DATE_TRUNC('month', "order".ordered_at AT TIME ZONE 'UTC') AS activity_month
     FROM orders AS "order"
     JOIN order_items AS item ON item.order_id = "order".id
     WHERE "order".deleted_at IS NULL
