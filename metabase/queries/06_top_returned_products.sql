@@ -12,8 +12,8 @@ FROM returns AS product_return
 JOIN products AS product ON product.id = product_return.product_id
 WHERE product_return.deleted_at IS NULL
   AND product.deleted_at IS NULL
-  [[AND product_return.returned_at >= {{start}}]]
-  [[AND product_return.returned_at <  {{end}}]]
+  [[AND product_return.returned_at >= CAST({{start}} AS timestamp) AT TIME ZONE 'UTC']]
+  [[AND product_return.returned_at <  CAST({{end}} AS timestamp) AT TIME ZONE 'UTC']]
 GROUP BY product.stock_code, product.description
 ORDER BY "Value Returned" DESC
 LIMIT 20;

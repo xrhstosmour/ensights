@@ -5,7 +5,7 @@
 -- Sorting stays chronological because ISO 8601 sorts correctly as text.
 SELECT
     TO_CHAR(
-        DATE_TRUNC('month', "order".ordered_at),
+        DATE_TRUNC('month', "order".ordered_at AT TIME ZONE 'UTC'),
         'YYYY-MM-DD"T"HH24:MI:SS.MS'
     )                                       AS "Date",
     COUNT(DISTINCT "order".id)              AS "Orders",
@@ -15,7 +15,7 @@ FROM order_items AS item
 JOIN orders AS "order" ON "order".id = item.order_id
 WHERE item.deleted_at IS NULL
   AND "order".deleted_at IS NULL
-  [[AND "order".ordered_at >= {{start}}]]
-  [[AND "order".ordered_at <  {{end}}]]
+  [[AND "order".ordered_at >= CAST({{start}} AS timestamp) AT TIME ZONE 'UTC']]
+  [[AND "order".ordered_at <  CAST({{end}} AS timestamp) AT TIME ZONE 'UTC']]
 GROUP BY "Date"
 ORDER BY "Date";
