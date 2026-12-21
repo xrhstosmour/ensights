@@ -45,6 +45,41 @@ read_env_scalar() {
     fi
 }
 
+usage() {
+    cat <<'USAGE'
+Usage: ./scripts/synchronize.sh [--data key=value]...
+
+Update the project to the latest 'YAP' template. Every answer is read back
+from the project's own files, so a sync keeps the options it was generated
+with. Pass --data to change one, for example to turn RedBeat on:
+
+  ./scripts/synchronize.sh --data include_redbeat=true
+USAGE
+}
+
+# Answers to change on this run, handed to `copier update` as `--data`.
+copier_data=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --data)
+            [ $# -ge 2 ] || error "--data needs a key=value argument"
+            case "$2" in
+                [a-z]*=*) copier_data+=(--data "$2") ;;
+                *) error "--data takes key=value, got '$2'" ;;
+            esac
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage
+            error "Unknown argument '$1'"
+            ;;
+    esac
+done
+
 PROJECT_DIR="$(pwd)"
 
 echo ""
@@ -132,18 +167,28 @@ traefik_host=$(read_env_scalar "TRAEFIK_HOST" ".env.example")
 timezone=$(read_env_scalar "TIMEZONE" ".env.example" "UTC")
 storage_region=$(read_env_scalar "STORAGE_REGION" ".env.example" "eu-central-1")
 
+# Read the port back out of the script that serves on it. Every other answer
+# is reconstructed from a project file, and this one has no .env entry, so
+# without it a sync answers the question with the template default and
+# rewrites the port the project actually uses.
+development_port=$(grep "^PORT=" scripts/start.sh 2>/dev/null | head -1 | cut -d= -f2)
+development_port=${development_port:-8000}
+
 has_extra() { grep -q "containers/.*/$1/docker-compose.yml" docker-compose.yml 2>/dev/null && echo "true" || echo "false"; }
 include_traefik=$(has_extra "traefik")
+include_website=$(has_extra "nginx")
+include_tiles=$(has_extra "tiles")
 include_glitchtip=$(has_extra "glitchtip")
 include_metabase=$(has_extra "metabase")
 include_pgadmin4=$(has_extra "pgadmin4")
 include_mailpit=$(has_extra "mailpit")
 include_redis_commander=$(has_extra "redis_commander")
 include_flower=$(has_extra "flower")
-include_minio=$(has_extra "minio")
-# Read from the compose command, not from pyproject.toml. `celery-redbeat` is
-# an unconditional dependency, so grepping pyproject matched every project and
-# flipped this to true on every sync, whatever the user had chosen. The
+include_object_storage=$(has_extra "seaweedfs")
+# Read from the compose command, not from pyproject.toml. `celery-redbeat` was
+# an unconditional dependency before `include_redbeat` gated it, so in a
+# project generated then, grepping pyproject matched whatever the user had
+# chosen and flipped this to true on every sync. The
 # scheduler named in docker-compose.app.yml is the thing that actually varies.
 include_redbeat=$(grep -q "RedBeatScheduler" docker-compose.app.yml 2>/dev/null && echo "true" || echo "false")
 
@@ -195,6 +240,8 @@ author_name: "${author_name}"
 author_email: "${author_email}"
 first_superuser_full_name: "${superuser}"
 include_traefik: $include_traefik
+include_website: $include_website
+include_tiles: $include_tiles
 traefik_host: "${traefik_host}"
 timezone: "${timezone}"
 include_glitchtip: $include_glitchtip
@@ -209,8 +256,9 @@ redis_commander_password: "${REDIS_COMMANDER_PASSWORD:-}"
 include_flower: $include_flower
 flower_password: "${FLOWER_PASSWORD:-}"
 include_redbeat: $include_redbeat
-include_minio: $include_minio
+include_object_storage: $include_object_storage
 storage_region: "${storage_region}"
+development_port: $development_port
 nested: $nested
 jwt_secret_key: "${SECRET_KEY:-}"
 postgresql_password: "${POSTGRESQL_PASSWORD:-}"
@@ -271,11 +319,13 @@ PY
 export YAP_SYNC=1
 info "Running copier update..."
 (
+    # The `+` form expands to nothing for an empty array, which a plain
+    # "${copier_data[@]}" under `set -u` rejects on the Bash 3 macOS ships.
     copier update --trust --conflict inline --defaults --vcs-ref "$_target" \
-        --answers-file "$ANSWERS_FILE" 2>&1 || exit 2
+        --answers-file "$ANSWERS_FILE" ${copier_data[@]+"${copier_data[@]}"} 2>&1 || exit 2
 
     # Check for unresolved merge conflicts from copier update.
-    if grep -rq "^<<<<<<< \|^>>>>>>> " --include="*.py" --include="*.yml" --include="*.yaml" --include="*.sh" --include="*.toml" . 2>/dev/null; then
+    if grep -rq "^<<<<<<< \|^>>>>>>> " --include="*.py" --include="*.yml" --include="*.yaml" --include="*.sh" --include="*.toml" --include="*.md" . 2>/dev/null; then
         warn "Inline merge conflicts found. Search for '<<<<<<<' markers and resolve them before committing."
         exit 3
     fi

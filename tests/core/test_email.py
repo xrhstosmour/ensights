@@ -200,7 +200,8 @@ class TestSendEmailFromTemplate:
         call_kwargs = mock_send.call_args.kwargs
         assert call_kwargs["to_email"] == "user@test.com"
         assert call_kwargs["subject"] == "Verify Email"
-        assert "Verify your email, Alice" in call_kwargs["body"]
+        assert "Confirm your email" in call_kwargs["body"]
+        assert "Confirm email: https://example.com/verify" in call_kwargs["body"]
         assert '<a href="https://example.com/verify"' in call_kwargs["html"]
 
     @pytest.mark.asyncio
@@ -272,6 +273,24 @@ class TestSendBatchEmails:
         assert mock_send.await_count == 2
 
     @pytest.mark.asyncio
+    async def test_values_are_escaped_in_the_html_body_only(self) -> None:
+        """A name carrying markup stays text in the HTML and as typed in plain."""
+        settings = _make_mock_settings()
+
+        with patch("app.core.email.send_email", new_callable=AsyncMock) as mock_send:
+            await send_batch_emails(
+                recipients=[{"email": "a@test.com", "name": "<a href=x>Al</a>"}],
+                subject="Hello",
+                body="Hi {name}",
+                html="<p>Hi {name}</p>",
+                settings=settings,
+            )
+
+        sent = mock_send.await_args.kwargs
+        assert sent["html"] == "<p>Hi &lt;a href=x&gt;Al&lt;/a&gt;</p>"
+        assert sent["body"] == "Hi <a href=x>Al</a>"
+
+    @pytest.mark.asyncio
     async def test_failure_logs_masked_recipient_not_plaintext_email(self) -> None:
         """A per-recipient failure must not log the plaintext email address."""
         settings = _make_mock_settings()
@@ -328,3 +347,105 @@ class TestSendBatchEmails:
         assert result["failed"] == 1
         _, kwargs = mock_logger.error.call_args
         assert "alice@example.com" not in kwargs["error"]
+
+
+class TestEmailTemplates:
+    """Every email renders through the layout with its own values."""
+
+    _CONTEXT = {
+        "name": "Alice",
+        "project": "TestApp",
+        "verification_url": "https://example.com/verify?token=a",
+        "reset_url": "https://example.com/reset?token=b",
+        "login_url": "https://example.com/login?token=c",
+    }
+
+    @pytest.mark.parametrize(
+        ("template_name", "url_key"),
+        [
+            ("verification.html", "verification_url"),
+            ("password_reset.html", "reset_url"),
+            ("magic_link.html", "login_url"),
+        ],
+    )
+    def test_each_link_email_carries_its_link(
+        self, template_name: str, url_key: str
+    ) -> None:
+        """The button and the copyable address both point at the token URL."""
+        from app.core.email import _get_jinja2_env
+
+        html = _get_jinja2_env().get_template(template_name).render(**self._CONTEXT)
+
+        address = self._CONTEXT[url_key].replace("&", "&amp;")
+        assert html.count(f'href="{address}"') == 2
+        assert "Alice" in html
+        assert "TestApp" in html
+
+    @pytest.mark.parametrize(
+        ("by_administrator", "shown", "hidden"),
+        [
+            (False, "Someone signed in to your TestApp account", "An administrator"),
+            (True, "An administrator asked", "Someone signed in"),
+        ],
+        ids=["self_service", "administrator"],
+    )
+    def test_the_change_notice_says_who_asked_and_masks_the_address(
+        self, by_administrator: bool, shown: str, hidden: str
+    ) -> None:
+        """The notice names who asked, masks the new address, and has no link."""
+        from app.core.email import _get_jinja2_env
+
+        template = _get_jinja2_env().get_template("email_change_notice.html")
+        html = template.render(
+            project="TestApp",
+            masked_email="***@example.org",
+            by_administrator=by_administrator,
+        )
+
+        assert shown in html
+        assert hidden not in html
+        assert "***@example.org" in html
+        assert "href=" not in html
+
+    def test_the_welcome_names_the_user(self) -> None:
+        """Its placeholders were once consumed when the project was made."""
+        from app.core.email import _get_jinja2_env
+
+        html = _get_jinja2_env().get_template("welcome.html").render(**self._CONTEXT)
+
+        assert "Welcome, Alice" in html
+        assert "Your TestApp account is ready." in html
+
+    def test_the_email_change_carries_its_link_and_not_the_name(self) -> None:
+        """The new address may belong to somebody else until its link is opened."""
+        from app.core.email import _get_jinja2_env
+
+        template = _get_jinja2_env().get_template("email_change.html")
+        html = template.render(**self._CONTEXT)
+
+        address = self._CONTEXT["verification_url"]
+        assert html.count(f'href="{address}"') == 2
+        assert "Alice" not in html
+        assert "TestApp" in html
+
+
+class TestPlainText:
+    """The plain text part reads on its own."""
+
+    def test_it_keeps_lines_and_link_addresses(self) -> None:
+        """A client without HTML still gets each paragraph and every link."""
+        from app.core.email import _plain_text
+
+        text = _plain_text(
+            "<html><head><title>Hidden</title></head><body>"
+            '<div class="preheader">Preview only</div>'
+            "<h1>Title</h1><p>First &amp; more.</p>"
+            '<p><a href="https://example.com/x?a=1&amp;b=2">Open</a></p>'
+            "</body></html>"
+        )
+
+        assert text.splitlines() == [
+            "Title",
+            "First & more.",
+            "Open: https://example.com/x?a=1&b=2",
+        ]

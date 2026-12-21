@@ -9,38 +9,40 @@ authors = [
 ]
 
 dependencies = [
-    "fastapi[standard]>=0.141.1",
-    "sqlmodel>=0.0.22",
+    "fastapi[standard-no-fastapi-cloud-cli]>=0.168.3",
+    "sqlmodel>=0.0.51",
     "greenlet>=3.1.1",
     "pydantic-settings>=2.6.0",
     "psycopg[binary]>=3.2.0",
-    "PyJWT[crypto]>=2.10.0",
-    "pwdlib[argon2,bcrypt]>=0.3.0",
+    # 2.14.0 is the first release without CVE-2026-102266, an
+    # authentication bypass where an empty HMAC key verifies, and the
+    # token-forgery issues alongside it. This is the library that checks
+    # every access token, so the floor is the fixed version rather than
+    # the oldest one that works.
+    "PyJWT[crypto]>=2.14.0",
+    "bcrypt>=5.0.0",
     "alembic>=1.14.0",
-    "tenacity>=9.0.0",
     "structlog>=25.0.0",
     "redis>=5.2.0",
     "celery>=5.4.0",
     "celery-redbeat>=2.3.0",
     "email-validator>=2.2.0",
     "phonenumbers>=8.13.0",
-    "httpx>=0.28.0",
+    # The http2 extra is for APNs, which refuses HTTP/1.1 outright.
+    "httpx[http2]>=0.28.0",
     "jinja2>=3.1.0",
     "pyotp>=2.9.0",
     "qrcode[pil]>=8.0",
     "webauthn>=2.8.0",
     "boto3>=1.35.0",
     "Pillow>=10.0.0",
-    "pybreaker>=0.8.0",
     # Analysis stack. These are runtime dependencies, not notebook extras:
     # the mining and clustering tasks run inside Celery workers.
     "pandas>=2.2.0",
     "mlxtend>=0.23.0",
     "statsmodels>=0.14.0",
-    "opentelemetry-api>=1.27.0",
-    "opentelemetry-sdk>=1.27.0",
     "amqp>=5.3.0",
-    "sentry-sdk>=2.0.0",
+    "sentry-sdk>=3.1.0,<4",
 ]
 
 [project.optional-dependencies]
@@ -49,11 +51,9 @@ dev = [
     "pytest-asyncio>=0.25.0",
     "pytest-cov>=6.0.0",
     "pytest-xdist>=3.6.0",
-    "httpx>=0.28.0",
     "mypy>=1.14.0",
     "ruff>=0.8.0",
     "pre-commit>=4.0.0",
-    "celery[redis]>=5.4.0",
 ]
 
 # Notebook and modelling stack. Kept out of the runtime dependencies so the
@@ -72,6 +72,9 @@ documents = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.fastapi]
+entrypoint = "app.main:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
@@ -92,7 +95,6 @@ module = [
     "webauthn.*",
     "boto3.*",
     "botocore.*",
-    "pybreaker.*",
     "phonenumbers.*",
     "mlxtend.*",
     "pandas.*",
@@ -148,6 +150,15 @@ python_files = ["test_*.py"]
 addopts = "-v --tb=short -n auto"
 markers = [
     "slow: requires running services; deselect with '-m \"not slow\"'",
+]
+# A tenant filter names one model's `tenant_id`. Applied to a query over a
+# different table, PostgreSQL has to bring the filtered table into the FROM
+# with no join condition, and the result is a cross join: counts come back
+# multiplied, and the table that was actually selected is left unscoped. It
+# is silent, the rows look plausible, and tests that assert on one row pass.
+# SQLAlchemy sees it every time, so the warning is the gate.
+filterwarnings = [
+    "error:SELECT statement has a cartesian product:sqlalchemy.exc.SAWarning",
 ]
 
 [tool.coverage.run]

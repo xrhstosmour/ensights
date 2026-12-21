@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 
@@ -11,7 +12,7 @@ from app.repositories.analytics_repository import PRICE_BANDS
 from app.repositories.analytics_repository import PRODUCT_CHARACTERISTICS
 
 # Fixed window, so the assertions below do not move with the wall clock.
-END = datetime(2026, 1, 1)
+END = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _band(price: Decimal) -> str:

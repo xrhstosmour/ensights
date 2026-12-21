@@ -6,6 +6,7 @@ This module defines background tasks for cache management.
 from app.celery_app import celery_app
 from app.core.cache import get_cache
 from app.core.logging import get_logger
+from app.core.settings import settings
 
 logger = get_logger("tasks.cache")
 
@@ -22,21 +23,16 @@ def warm_cache(self) -> dict:
     """
     logger.info("cache_warm_started", task_id=self.request.id)
 
-    try:
-        import asyncio
+    import asyncio
 
-        asyncio.run(_warm_cache_async())
+    asyncio.run(_warm_cache_async())
 
-        logger.info("cache_warm_completed", task_id=self.request.id)
+    logger.info("cache_warm_completed", task_id=self.request.id)
 
-        return {
-            "status": "completed",
-            "task_id": self.request.id,
-        }
-
-    except Exception as e:
-        logger.error("cache_warm_failed", task_id=self.request.id, error=str(e))
-        raise
+    return {
+        "status": "completed",
+        "task_id": self.request.id,
+    }
 
 
 async def _warm_cache_async() -> None:
@@ -46,7 +42,7 @@ async def _warm_cache_async() -> None:
     # Add placeholder cache entries.
     # In production, load actual frequently accessed data.
     await cache.set("system:health", {"status": "ok"}, ttl=300)
-    await cache.set("system:version", "1.0.0", ttl=3600)
+    await cache.set("system:version", settings.RELEASE, ttl=3600)
 
 
 @celery_app.task(bind=True, name="app.tasks.cache.clear_cache")
@@ -61,22 +57,17 @@ def clear_cache(self, pattern: str = "*") -> dict:
     """
     logger.info("cache_clear_started", task_id=self.request.id, pattern=pattern)
 
-    try:
-        import asyncio
+    import asyncio
 
-        asyncio.run(_clear_cache_async(pattern))
+    asyncio.run(_clear_cache_async(pattern))
 
-        logger.info("cache_clear_completed", task_id=self.request.id)
+    logger.info("cache_clear_completed", task_id=self.request.id)
 
-        return {
-            "status": "completed",
-            "pattern": pattern,
-            "task_id": self.request.id,
-        }
-
-    except Exception as e:
-        logger.error("cache_clear_failed", task_id=self.request.id, error=str(e))
-        raise
+    return {
+        "status": "completed",
+        "pattern": pattern,
+        "task_id": self.request.id,
+    }
 
 
 async def _clear_cache_async(pattern: str) -> None:

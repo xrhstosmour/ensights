@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from app.main import SENTRY_SENSITIVE_KEYS
-from app.main import _scrub_sensitive_data
+from app.core.sentry import SENTRY_SENSITIVE_KEYS
+from app.core.sentry import _scrub_sensitive_data
 
 
 class TestSentryScrub:
@@ -30,6 +30,20 @@ class TestSentryScrub:
 
         assert scrubbed["extra"]["email"] == "[Filtered]"
         assert scrubbed["extra"]["name"] == "Alice"
+
+    def test_client_ip_values_are_redacted(self) -> None:
+        """Client IPs are scrubbed, which `sentry-sdk` 3 no longer does."""
+        event = {
+            "extra": {"client_ip": "203.0.113.9", "remote_addr": "203.0.113.9"},
+            "contexts": {"proxy": {"forwarded_for": "198.51.100.23"}},
+        }
+
+        scrubbed = _scrub_sensitive_data(event)
+
+        assert (scrubbed["extra"], scrubbed["contexts"]["proxy"]) == (
+            {"client_ip": "[Filtered]", "remote_addr": "[Filtered]"},
+            {"forwarded_for": "[Filtered]"},
+        )
 
     def test_sensitive_keys_include_pii_fields(self) -> None:
         """`SENTRY_SENSITIVE_KEYS` covers PII, not just secrets."""

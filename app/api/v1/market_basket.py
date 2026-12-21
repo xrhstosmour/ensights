@@ -7,7 +7,6 @@ restricted to superusers.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter
@@ -15,6 +14,7 @@ from fastapi import Query
 from fastapi import status
 
 from app.core.logging import get_logger
+from app.core.moments import Moment
 from app.dependencies import CurrentUser
 from app.dependencies import SessionDependency
 from app.dependencies import SuperuserUser
@@ -79,8 +79,8 @@ async def start_run(
     minimum_support: Annotated[float, Query(gt=0.0, le=1.0)] = 0.01,
     minimum_confidence: Annotated[float, Query(gt=0.0, le=1.0)] = 0.3,
     maximum_itemset_size: Annotated[int | None, Query(ge=1, le=10)] = None,
-    start: Annotated[datetime | None, Query()] = None,
-    end: Annotated[datetime | None, Query()] = None,
+    start: Annotated[Moment | None, Query()] = None,
+    end: Annotated[Moment | None, Query()] = None,
 ) -> MiningRunAccepted:
     """Queue a market basket analysis.
 

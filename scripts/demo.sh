@@ -95,7 +95,7 @@ echo ""
 echo "  Demo login: ${FIRST_SUPERUSER_EMAIL:-admin@ensights.com}"
 echo "  Password:   see FIRST_SUPERUSER_PASSWORD in .env (not printed here)"
 echo ""
-echo "  Check it all works: ./scripts/verify.sh, from another terminal"
+echo "  Check it all works: ./scripts/verify_demo.sh, from another terminal"
 echo "────────────────────────────────────────────────────────────"
 echo ""
 

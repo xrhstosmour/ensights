@@ -6,6 +6,8 @@ Settings are validated at startup to ensure required secrets are configured.
 
 from __future__ import annotations
 
+import base64
+import re
 import warnings
 from pathlib import Path
 from typing import Annotated
@@ -18,11 +20,15 @@ from urllib.parse import urlsplit
 from pydantic import AnyUrl
 from pydantic import BeforeValidator
 from pydantic import EmailStr
+from pydantic import Field
 from pydantic import HttpUrl
+from pydantic import IPvAnyNetwork
 from pydantic import PostgresDsn
 from pydantic import computed_field
+from pydantic import field_validator
 from pydantic import model_validator
 from pydantic_settings import BaseSettings
+from pydantic_settings import NoDecode
 from pydantic_settings import SettingsConfigDict
 
 
@@ -48,6 +54,21 @@ def parse_cors(v: Any) -> list[str] | str:  # noqa: ANN401
     raise ValueError(v)
 
 
+#: Where the administration surface answers unless configured otherwise:
+#: loopback, the RFC 1918 ranges, carrier-grade NAT, which is where
+#: `Tailscale` addresses live, and IPv6 unique local. A VPN or the host
+#: itself is the way in, never the open internet.
+PRIVATE_NETWORKS = (
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "::1/128",
+    "fc00::/7",
+)
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables.
 
@@ -58,6 +79,8 @@ class Settings(BaseSettings):
     Attributes:
         API_V1_STR: URL prefix for API versioning
         PROJECT_NAME: Display name for the application
+        PRODUCT_NAME: Name users see in mail and authenticator apps,
+            defaults to PROJECT_NAME
         ENVIRONMENT: Deployment environment (local/staging/production)
         SECRET_KEY: Cryptographic key for JWT signing
         ACCESS_TOKEN_EXPIRE_MINUTES: JWT access token lifetime
@@ -87,6 +110,20 @@ class Settings(BaseSettings):
         RATE_LIMIT_PER_MINUTE_API_KEY: Rate limit per API key
         RATE_LIMIT_PER_MINUTE_AUTH: Rate limit per client IP on unauthenticated
             auth endpoints (login, register, forgot-password, magic-link)
+        LOGIN_MAX_ATTEMPTS_PER_ACCOUNT: Logins one email may attempt per window,
+            from all addresses together, before further attempts get a 429
+        LOGIN_MAX_ATTEMPTS_PER_ACCOUNT_AND_ADDRESS: The same limit for one
+            email from one address, lower, so a single source cannot lock the
+            account for everyone else
+        LOGIN_ATTEMPT_WINDOW: Seconds those windows last
+        RATE_LIMIT_GLOBAL_ENABLED: Turn the limit in front of every route on or off
+        RATE_LIMIT_GLOBAL_ANONYMOUS_PER_MINUTE: Allowance per client IP
+        RATE_LIMIT_GLOBAL_AUTHENTICATED_PER_MINUTE: Allowance per signed-in user
+        RATE_LIMIT_GLOBAL_API_KEY_PER_MINUTE: Extra cap per API key, on top of the
+            per IP one, so from one IP the smaller of the two applies
+        ABUSE_FAILURE_THRESHOLD: 404, 405 and 422 answers per caller that trigger a block
+        ABUSE_FAILURE_WINDOW_SECONDS: Window those answers are counted in
+        ABUSE_BLOCK_SECONDS: How long a blocked caller is refused
     """
 
     model_config = SettingsConfigDict(
@@ -102,6 +139,12 @@ class Settings(BaseSettings):
     # API Configuration.
     API_V1_STR: str = "/api/v1"
     PROJECT_NAME: str = "Ensights"
+    PRODUCT_NAME: str = ""
+    # Where the terms and the privacy policy are published. Linked from the
+    # interactive docs when set, and left out when empty: a link to a page
+    # nobody wrote is worse than none, so there is no default.
+    TERMS_OF_SERVICE_URL: str = ""
+    PRIVACY_POLICY_URL: str = ""
     ENVIRONMENT: Literal["local", "staging", "production"] = "production"
 
     # Security.
@@ -132,6 +175,13 @@ class Settings(BaseSettings):
             origins = [str(o) for o in self.BACKEND_CORS_ORIGINS]
 
         return [str(origin).rstrip("/") for origin in origins] + [self.FRONTEND_HOST]
+
+    # Administration surface. Who may reach `/admin` at all, by client
+    # address, comma separated. Empty turns the surface off. See
+    # `app.admin.network` for why the client address can be trusted.
+    ADMIN_ALLOWED_NETWORKS: Annotated[
+        list[IPvAnyNetwork], NoDecode, BeforeValidator(parse_cors)
+    ] = Field(default=list(PRIVATE_NETWORKS), validate_default=True)
 
     # PostgreSQL Database.
     POSTGRESQL_SERVER: str = "localhost"
@@ -269,12 +319,42 @@ class Settings(BaseSettings):
     RATE_LIMIT_PER_MINUTE: int = 60
     RATE_LIMIT_PER_MINUTE_API_KEY: int = 300
     RATE_LIMIT_PER_MINUTE_AUTH: int = 10
+    LOGIN_MAX_ATTEMPTS_PER_ACCOUNT: int = 30
+    LOGIN_MAX_ATTEMPTS_PER_ACCOUNT_AND_ADDRESS: int = 10
+    LOGIN_ATTEMPT_WINDOW: int = 900
+
+    # Global abuse limits, in front of every route, see
+    # `app.api.global_rate_limit`. A valid access token is counted by user,
+    # an `X-API-Key` by a hash of its value, anything else by client IP. A caller with
+    # `ABUSE_FAILURE_THRESHOLD` 404, 405 or 422 answers within
+    # `ABUSE_FAILURE_WINDOW_SECONDS` is refused for `ABUSE_BLOCK_SECONDS`.
+    RATE_LIMIT_GLOBAL_ENABLED: bool = True
+    RATE_LIMIT_GLOBAL_ANONYMOUS_PER_MINUTE: int = 300
+    RATE_LIMIT_GLOBAL_AUTHENTICATED_PER_MINUTE: int = 600
+    RATE_LIMIT_GLOBAL_API_KEY_PER_MINUTE: int = 300
+    ABUSE_FAILURE_THRESHOLD: int = 30
+    ABUSE_FAILURE_WINDOW_SECONDS: int = 60
+    ABUSE_BLOCK_SECONDS: int = 300
 
     # SSL certificate for Celery broker TLS verification.
     SSL_CERTIFICATE_PATH: str = ""
 
     # Idempotency.
     IDEMPOTENCY_TTL_HOURS: int = 24
+
+    # The oldest client build still served, as `major.minor.patch`. Older
+    # builds sending `X-Client-Version` are answered 426. Empty serves all.
+    MINIMUM_CLIENT_VERSION: str = ""
+
+    # The youngest age an account may be opened at. Registration has to
+    # confirm it, and the answer is kept as a `minimum_age` consent record.
+    # Zero asks nothing. The right number depends on the countries served.
+    MINIMUM_AGE: int = Field(default=0, ge=0)
+
+    # What is running, as the commit the image was built from. Passed in as
+    # the `RELEASE` build argument, so the API reports, and Sentry groups
+    # errors by, the code actually deployed rather than a hand-kept number.
+    RELEASE: str = "development"
 
     # Performance Tuning.
     DATABASE_POOL_SIZE: int = 10
@@ -291,6 +371,8 @@ class Settings(BaseSettings):
     CELERY_CLEANUP_AUDIT_LOGS_HOUR: int = 3
     CELERY_CACHE_WARM_HOUR: int = 6
     CELERY_PURGE_GRAVEYARD_HOUR: int = 4
+    CELERY_PURGE_OUTBOX_HOUR: int = 5
+    CELERY_CLEANUP_API_KEYS_HOUR: int = 2
 
     # Superuser (created on first startup).
     FIRST_SUPERUSER_EMAIL: EmailStr = "admin@ensights.com"
@@ -312,6 +394,17 @@ class Settings(BaseSettings):
     # Google OAuth CSRF state token TTL in seconds (default: 10 minutes).
     GOOGLE_OAUTH_STATE_TTL_SECONDS: int = 600
 
+    # Sign in with Apple. The native apps only need `APPLE_BUNDLE_ID`, the
+    # audience of the identity tokens they send. The web flow needs the
+    # Services ID as `APPLE_CLIENT_ID` and a Sign in with Apple key from the
+    # developer account: its ID, the team ID, and the `.p8` contents, PEM
+    # and all. Leave them empty to disable the matching flow.
+    APPLE_BUNDLE_ID: str = ""
+    APPLE_CLIENT_ID: str = ""
+    APPLE_TEAM_ID: str = ""
+    APPLE_KEY_ID: str = ""
+    APPLE_PRIVATE_KEY: str = ""
+
     # PostgreSQL full-text search language configuration.
     FTS_LANGUAGE: str = "simple"
 
@@ -324,6 +417,16 @@ class Settings(BaseSettings):
     TOTP_MAX_ATTEMPTS: int = 5
     TOTP_REPLAY_TTL: int = 90
     TOTP_RECOVERY_CODE_COUNT: int = 10
+
+    # WebSocket limits, counted per worker process. A socket past either
+    # connection cap is refused with close code 1013, one past the lifetime
+    # is closed so the client reconnects, one sending more than the message
+    # size is closed with 1009.
+    WS_MAX_CONNECTIONS_PER_USER: int = 3
+    WS_MAX_CONNECTIONS_TOTAL: int = 200
+    WS_MAX_ADMIN_CONNECTIONS: int = 5
+    WS_MAX_LIFETIME_SECONDS: int = 3600
+    WS_MAX_MESSAGE_BYTES: int = 1024
 
     # Email (SMTP) - for sending transactional emails.
     SMTP_HOST: str = "localhost"
@@ -339,8 +442,55 @@ class Settings(BaseSettings):
     WEBAUTHN_RP_NAME: str = "Ensights"
     WEBAUTHN_CHALLENGE_TTL_SECONDS: int = 300
 
-    #     # File storage (MinIO / S3-compatible).
+    # The native apps allowed to use this domain's passkeys, comma
+    # separated. iOS: `<team id>.<bundle id>`. Android: the package and the
+    # SHA-256 fingerprints of the certificates that sign it, `AB:CD:...`.
+    # Empty serves no association file, and passkeys work on the web only.
+    APPLE_APP_IDS: Annotated[list[str], NoDecode, BeforeValidator(parse_cors)] = []
+    ANDROID_APP_PACKAGE: str = ""
+    ANDROID_CERT_FINGERPRINTS: Annotated[
+        list[str], NoDecode, BeforeValidator(parse_cors)
+    ] = []
+    # The link paths the apps open instead of the browser, comma separated,
+    # `*` matching any run of characters, `/auth/*`. Empty opens none.
+    APP_LINK_PATHS: Annotated[list[str], NoDecode, BeforeValidator(parse_cors)] = []
+
+    @field_validator("ANDROID_CERT_FINGERPRINTS")
+    @classmethod
+    def _fingerprints_are_sha256(cls, fingerprints: list[str]) -> list[str]:
+        """Upper case, and refused unless each is 32 colon separated bytes."""
+        normalized = [fingerprint.strip().upper() for fingerprint in fingerprints]
+        for fingerprint in normalized:
+            if not re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){31}", fingerprint):
+                raise ValueError(
+                    "ANDROID_CERT_FINGERPRINTS takes SHA-256 fingerprints, "
+                    "32 bytes as AB:CD:..."
+                )
+        return normalized
+
+    @computed_field  # type: ignore[prop-decorator]  # pyright: ignore[reportDecoratorUsage]
+    @property
+    def webauthn_origins(self) -> list[str]:
+        """Every origin a passkey ceremony may come from.
+
+        The web frontend, the relying party's own domain, which is what an
+        iOS app presents, and one `android:apk-key-hash:` origin per signing
+        certificate, which is what an Android app presents instead.
+        """
+        origins = [self.FRONTEND_HOST.rstrip("/"), f"https://{self.WEBAUTHN_RP_ID}"]
+        for fingerprint in self.ANDROID_CERT_FINGERPRINTS:
+            digest = bytes.fromhex(fingerprint.replace(":", ""))
+            encoded = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+            origins.append(f"android:apk-key-hash:{encoded}")
+        return list(dict.fromkeys(origins))
+
+    #     # File storage (S3-compatible).
     STORAGE_BACKEND: str = "file"
+    # The port the local gateway publishes. Named here as well as in the
+    # container configuration so the two can be checked against each
+    # other, see `_reject_storage_endpoint_drift`.
+    STORAGE_API_PORT: int = 9000
+
     STORAGE_ENDPOINT: str = ""
     STORAGE_ACCESS_KEY: str = ""
     STORAGE_SECRET_KEY: str = ""
@@ -348,6 +498,31 @@ class Settings(BaseSettings):
     STORAGE_REGION: str = "eu-central-1"
     STORAGE_MAX_FILE_SIZE: int = 10485760
     STORAGE_PUBLIC_URL: str = ""
+
+    # Push notifications. Apple is talked to directly and Google through
+    # FCM, because Android has no direct equivalent. Both are free, and the
+    # Apple key is needed either way: routing iOS through FCM would only
+    # add a hop, since FCM delivers to iOS by forwarding through APNs with
+    # a key you upload to it.
+    #
+    # Leave `APNS_KEY_ID` and `FCM_PROJECT_ID` empty and nothing is sent,
+    # which is the correct state for local development.
+    APNS_KEY_ID: str = ""
+    APNS_TEAM_ID: str = ""
+    # The contents of the `.p8` Apple hands out once, PEM and all. Held as
+    # a string rather than a path so it can arrive as a secret like every
+    # other credential here.
+    APNS_PRIVATE_KEY: str = ""
+    # The app's bundle identifier. Apple rejects a push whose topic does
+    # not match the certificate, so this is not optional once keys are set.
+    APNS_TOPIC: str = ""
+    # Apple runs two hosts and a token minted for one is refused by the
+    # other. Debug builds get their tokens from the sandbox.
+    APNS_USE_SANDBOX: bool = False
+
+    FCM_PROJECT_ID: str = ""
+    # The whole service-account JSON Google hands out, as a string.
+    FCM_SERVICE_ACCOUNT_JSON: str = ""
 
     # Email verification token TTL in seconds (default: 24 hours).
     EMAIL_VERIFICATION_TOKEN_TTL_SECONDS: int = 86400
@@ -400,21 +575,82 @@ class Settings(BaseSettings):
         return host in self.__loopback_hosts
 
     @model_validator(mode="after")
+    def _default_product_name(self) -> Self:
+        """Fall back to the project name when no product name is set.
+
+        The service and the product it ships can carry different names,
+        and only the product's reaches users.
+
+        Returns:
+            The validated settings.
+        """
+        if not self.PRODUCT_NAME:
+            self.PRODUCT_NAME = self.PROJECT_NAME
+        return self
+
+    @model_validator(mode="after")
     def _enforce_non_default_secrets(self) -> Self:
         """Validate all required secrets are configured for non-local environments."""
         self._check_secret("SECRET_KEY", self.SECRET_KEY)
         self._check_secret("POSTGRESQL_PASSWORD", self.POSTGRESQL_PASSWORD)
         self._check_secret("FIRST_SUPERUSER_PASSWORD", self.FIRST_SUPERUSER_PASSWORD)
         self._check_secret("RABBITMQ_PASSWORD", self.RABBITMQ_PASSWORD)
+        # Redis holds the token blacklist, WebSocket tickets, second-factor
+        # challenges and rate limits, so an open one undoes all of them.
+        self._check_secret("REDIS_PASSWORD", self.REDIS_PASSWORD)
         self._check_secret("CRYPTO_KEY", self.CRYPTO_KEY)
 
         if self.GOOGLE_CLIENT_ID:
             self._check_secret("GOOGLE_CLIENT_SECRET", self.GOOGLE_CLIENT_SECRET)
+        if self.APPLE_CLIENT_ID:
+            self._check_secret("APPLE_PRIVATE_KEY", self.APPLE_PRIVATE_KEY)
         if self.SMTP_USER:
             self._check_secret("SMTP_PASSWORD", self.SMTP_PASSWORD)
         if self.STORAGE_BACKEND == "s3":
             self._check_secret("STORAGE_SECRET_KEY", self.STORAGE_SECRET_KEY)
+        if self.APNS_KEY_ID:
+            self._check_secret("APNS_PRIVATE_KEY", self.APNS_PRIVATE_KEY)
+        if self.FCM_PROJECT_ID:
+            self._check_secret(
+                "FCM_SERVICE_ACCOUNT_JSON", self.FCM_SERVICE_ACCOUNT_JSON
+            )
 
+        return self
+
+    @model_validator(mode="after")
+    def _reject_storage_endpoint_drift(self) -> Self:
+        """Refuse to start when the storage endpoint names the wrong port.
+
+        `STORAGE_API_PORT` and `STORAGE_ENDPOINT` have to agree, and
+        nothing linked them. Moving the gateway off its default port, to
+        clear a collision with something else on the machine, left the
+        endpoint pointing at the old one. Every upload then failed with a
+        connection error at the first byte, which reads as the storage
+        server being down rather than as one stale line of configuration.
+
+        Only for a loopback endpoint, which is the local gateway. A
+        deployment names a real host and the local port says nothing
+        about it.
+
+        Returns:
+            The validated settings.
+
+        Raises:
+            ValueError: If a loopback endpoint names a different port.
+        """
+        if not self.STORAGE_ENDPOINT:
+            return self
+        parsed = urlsplit(self.STORAGE_ENDPOINT)
+        if parsed.hostname not in self.__loopback_hosts:
+            return self
+        if parsed.port is not None and parsed.port != self.STORAGE_API_PORT:
+            message = (
+                f"STORAGE_ENDPOINT names port {parsed.port} but "
+                f"STORAGE_API_PORT is {self.STORAGE_API_PORT}. The local "
+                "gateway is on one of them, and uploads fail against the "
+                "other."
+            )
+            raise ValueError(message)
         return self
 
     @model_validator(mode="after")
@@ -458,6 +694,38 @@ class Settings(BaseSettings):
             f"while ENVIRONMENT is '{self.ENVIRONMENT}'. Set FRONTEND_HOST, and "
             "BACKEND_CORS_ORIGINS if used, to the deployed frontend's origin. "
             "The API sends credentialed CORS responses to these origins."
+        )
+
+    @model_validator(mode="after")
+    def _reject_development_mail_server(self) -> Self:
+        """Refuse to serve a deployed environment that mails nobody.
+
+        `SMTP_HOST` defaults to `localhost`, and the development stack sends
+        to `mailpit`, which keeps every message and delivers none. Either
+        one in a deployed environment means verification, reset and
+        magic-link emails are accepted, reported sent, and never arrive.
+
+        Returns:
+            The validated settings instance.
+
+        Raises:
+            ValueError: If a deployed environment sends to a local server.
+        """
+        if self.ENVIRONMENT == "local":
+            return self
+        if self.SMTP_HOST.strip().lower() not in {
+            "",
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "mailpit",
+        }:
+            return self
+        raise ValueError(
+            f"SMTP_HOST is '{self.SMTP_HOST}' while ENVIRONMENT is "
+            f"'{self.ENVIRONMENT}', so no email would reach anyone. Set "
+            "SMTP_HOST, SMTP_USER and SMTP_PASSWORD to a transactional email "
+            "provider."
         )
 
 

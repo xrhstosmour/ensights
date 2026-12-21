@@ -15,10 +15,19 @@ dist/
 # Environments.
 .env
 .env.local
+.env.production
 .env.*.local
 .venv/
 venv/
 ENV/
+
+# Library skills, links into `.venv/` that `uvx library-skills` recreates.
+.agents/skills/fastapi
+.agents/skills/sqlmodel
+.agents/skills/typer
+.claude/skills/fastapi
+.claude/skills/sqlmodel
+.claude/skills/typer
 
 # Python
 *.pyc
@@ -57,6 +66,9 @@ Thumbs.db
 .htpasswd
 .certificates
 
+# Let's Encrypt account and certificate private keys, written by Traefik.
+acme.json
+
 # Copier.
 # Reconstructed at sync time from .env and project files.
 # Must never be committed because it may contain secrets.
@@ -70,3 +82,15 @@ celerybeat-schedule
 # ciphertext and every password hash.
 backups/
 *.sql.gz
+
+# The off-box repository's address and encryption key, and the SSH key
+# for reaching it, used by scripts/offsite_backup.sh. Only the example is
+# committed.
+deploy/backup.env
+deploy/ssh/
+
+# Snapshots pulled back by scripts/restore.sh, the same data as backups/.
+restore/
+
+# Backups, from editors or `sed -i.bak`, which can hold a copy of `.env`.
+*.bak

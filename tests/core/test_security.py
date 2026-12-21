@@ -12,7 +12,9 @@ import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from app.core.encryption import crypto
 from app.core.security import DUMMY_PASSWORD_HASH
+from app.core.security import MAX_PASSWORD_BYTES
 from app.core.security import TokenRateLimitError
 from app.core.security import _check_token_rate_limit
 from app.core.security import blacklist_token
@@ -26,8 +28,13 @@ from app.core.security import decode_token
 from app.core.security import generate_api_key
 from app.core.security import generate_api_key_id
 from app.core.security import generate_password_hash
+from app.core.security import generate_unusable_password_hash
+from app.core.security import is_legacy_api_key_hash
+from app.core.security import is_password_usable
 from app.core.security import is_token_blacklisted
 from app.core.security import mask_api_key
+from app.core.security import purge_user_tokens
+from app.core.security import verify_api_key
 from app.core.security import verify_email_verification_token
 from app.core.security import verify_magic_link_token
 from app.core.security import verify_password
@@ -95,6 +102,55 @@ class TestTokenCreation:
         assert len(token) > 0
 
 
+class TestTokensNameTheirDatabase:
+    """A token from one database is not accepted by the other."""
+
+    def test_a_main_database_token_carries_no_claim(self) -> None:
+        """Every token issued before this, and from main, stays as it was."""
+        from app.core.security import create_access_token
+        from app.core.security import decode_token
+
+        payload = decode_token(create_access_token("user"))
+
+        assert "db" not in payload
+
+    def test_an_additional_database_token_is_refused_by_main(self) -> None:
+        """Seeded from production, the same user ID exists in both."""
+        import jwt
+
+        from app.core.security import create_access_token
+        from app.core.security import decode_token
+        from app.database import ADDITIONAL_DATABASE_MODE
+        from app.database import database_mode_variable
+
+        token_mode = database_mode_variable.set(ADDITIONAL_DATABASE_MODE)
+        try:
+            token = create_access_token("user")
+            assert decode_token(token)["db"] == ADDITIONAL_DATABASE_MODE
+        finally:
+            database_mode_variable.reset(token_mode)
+
+        with pytest.raises(jwt.InvalidTokenError, match="another database"):
+            decode_token(token)
+
+    def test_a_main_database_token_is_refused_by_additional(self) -> None:
+        """The other way round, a production token cannot open the preview."""
+        import jwt
+
+        from app.core.security import create_refresh_token
+        from app.core.security import decode_token
+        from app.database import ADDITIONAL_DATABASE_MODE
+        from app.database import database_mode_variable
+
+        token = create_refresh_token("user")
+        token_mode = database_mode_variable.set(ADDITIONAL_DATABASE_MODE)
+        try:
+            with pytest.raises(jwt.InvalidTokenError, match="another database"):
+                decode_token(token)
+        finally:
+            database_mode_variable.reset(token_mode)
+
+
 class TestTokenDecoding:
     """Tests for JWT token decoding."""
 
@@ -156,6 +212,19 @@ class TestAPIKeyGeneration:
         assert isinstance(hashed_key, str)
         assert full_key.startswith("sk_")
         assert len(full_key) == 35
+
+    def test_the_stored_hash_verifies_only_its_own_key(self) -> None:
+        """The hash is SHA-256, checked without bcrypt."""
+        full_key, hashed_key = generate_api_key()
+
+        assert hashed_key.startswith("sha256:")
+        assert not is_legacy_api_key_hash(hashed_key)
+        assert verify_api_key(full_key, hashed_key)
+        assert not verify_api_key(full_key + "x", hashed_key)
+
+    def test_a_bcrypt_hash_is_legacy(self) -> None:
+        """Keys made before SHA-256 are told apart by their prefix."""
+        assert is_legacy_api_key_hash(generate_password_hash("sk_old"))
 
     def test_generate_api_key_id_returns_id(self) -> None:
         """API key ID should be generated."""
@@ -234,7 +303,8 @@ def mock_redis() -> AsyncMock:
     redis = AsyncMock()
     redis.set = AsyncMock(return_value="OK")
     redis.setex = AsyncMock()
-    redis.getdel = AsyncMock()
+    redis.getdel = AsyncMock(return_value=None)
+    redis.delete = AsyncMock()
     redis.exists = AsyncMock(return_value=0)
     return redis
 
@@ -358,18 +428,17 @@ class TestEmailVerificationTokens:
         """Token is created, rate-limited, and stored in Redis."""
         user_id = uuid4()
 
-        token = await create_email_verification_token(user_id)
+        token = await create_email_verification_token(user_id, "a@example.com")
 
         # Rate limit check was called.
         mock_redis.set.assert_awaited_once_with(
             f"rate_limit:email_verification:{user_id}", "1", nx=True, ex=60
         )
-        # Token was stored with the expected prefix and user_id value.
-        mock_redis.setex.assert_called_once()
-        call_args = mock_redis.setex.call_args
+        # Token was stored with the expected prefix, bound to the address.
+        call_args = mock_redis.setex.await_args_list[0]
         assert call_args[0][0].startswith("email_verification:")
         assert call_args[0][1] == 86400  # 24h TTL default
-        assert call_args[0][2] == str(user_id)
+        assert call_args[0][2] == f"{user_id}:{crypto.hash_for_search('a@example.com')}"
         # Returned token is a non-empty string.
         assert isinstance(token, str)
         assert len(token) > 0
@@ -380,14 +449,26 @@ class TestEmailVerificationTokens:
     async def test_verify_email_verification_token_valid(
         self, mock_redis: AsyncMock, _patch_get_redis: None
     ) -> None:
-        """Valid token returns the stored user UUID."""
+        """Valid token returns the stored user UUID and address hash."""
         user_id = uuid4()
-        mock_redis.getdel = AsyncMock(return_value=str(user_id))
+        mock_redis.getdel = AsyncMock(return_value=f"{user_id}:hmac:abc=")
 
         result = await verify_email_verification_token("valid-token")
 
-        assert result == user_id
+        assert result == (user_id, "hmac:abc=")
         mock_redis.getdel.assert_awaited_once_with("email_verification:valid-token")
+
+    @pytest.mark.asyncio
+    async def test_verify_email_verification_token_without_address_hash(
+        self, mock_redis: AsyncMock, _patch_get_redis: None
+    ) -> None:
+        """A token stored before addresses were bound carries an empty hash."""
+        user_id = uuid4()
+        mock_redis.getdel = AsyncMock(return_value=str(user_id))
+
+        result = await verify_email_verification_token("old-token")
+
+        assert result == (user_id, "")
 
     @pytest.mark.asyncio
     async def test_verify_email_verification_token_invalid(
@@ -419,8 +500,7 @@ class TestPasswordResetTokens:
         mock_redis.set.assert_awaited_once_with(
             f"rate_limit:password_reset:{user_id}", "1", nx=True, ex=60
         )
-        mock_redis.setex.assert_called_once()
-        call_args = mock_redis.setex.call_args
+        call_args = mock_redis.setex.await_args_list[0]
         assert call_args[0][0].startswith("password_reset:")
         assert call_args[0][1] == 3600  # 1h TTL default
         assert call_args[0][2] == str(user_id)
@@ -470,8 +550,7 @@ class TestMagicLinkTokens:
         mock_redis.set.assert_awaited_once_with(
             f"rate_limit:magic_link:{user_id}", "1", nx=True, ex=30
         )
-        mock_redis.setex.assert_called_once()
-        call_args = mock_redis.setex.call_args
+        call_args = mock_redis.setex.await_args_list[0]
         assert call_args[0][0].startswith("magic_link:")
         assert call_args[0][1] == 900  # 15min TTL default
         assert call_args[0][2] == str(user_id)
@@ -501,6 +580,74 @@ class TestMagicLinkTokens:
         result = await verify_magic_link_token("invalid-token")
 
         assert result is None
+
+
+# One live token per user and purpose
+
+
+class TestUserTokenLifecycle:
+    """Tests for replacing and purging a user's outstanding tokens."""
+
+    @pytest.mark.asyncio
+    async def test_issuing_a_token_deletes_the_one_it_replaces(
+        self, mock_redis: AsyncMock, _patch_get_redis: None
+    ) -> None:
+        """A second reset link must leave the first one dead."""
+        user_id = uuid4()
+        mock_redis.getdel = AsyncMock(return_value="earlier-token")
+
+        token = await create_password_reset_token(user_id)
+
+        mock_redis.getdel.assert_awaited_once_with(f"password_reset:user:{user_id}")
+        mock_redis.delete.assert_awaited_once_with("password_reset:earlier-token")
+        mock_redis.setex.assert_any_await(f"password_reset:user:{user_id}", 3600, token)
+
+    @pytest.mark.asyncio
+    async def test_purge_user_tokens_revokes_every_purpose(
+        self, mock_redis: AsyncMock, _patch_get_redis: None
+    ) -> None:
+        """A password or email change kills reset, magic link and verification."""
+        user_id = uuid4()
+        live = {
+            f"email_verification:user:{user_id}": "verify-token",
+            f"password_reset:user:{user_id}": "reset-token",
+            f"magic_link:user:{user_id}": "magic-token",
+        }
+        mock_redis.getdel = AsyncMock(side_effect=lambda key: live.pop(key, None))
+
+        await purge_user_tokens(user_id)
+
+        deleted = {call.args[0] for call in mock_redis.delete.await_args_list}
+        assert deleted == {
+            "email_verification:verify-token",
+            "password_reset:reset-token",
+            "magic_link:magic-token",
+        }
+
+    @pytest.mark.asyncio
+    async def test_purge_user_tokens_with_nothing_outstanding(
+        self, mock_redis: AsyncMock, _patch_get_redis: None
+    ) -> None:
+        """Purging a user with no live tokens deletes nothing."""
+        await purge_user_tokens(uuid4())
+
+        mock_redis.delete.assert_not_awaited()
+
+
+class TestUnusablePassword:
+    """Tests for the marker on accounts that have no password."""
+
+    def test_unusable_hash_never_verifies(self) -> None:
+        """No candidate, not even the marker itself, matches an unusable hash."""
+        hashed = generate_unusable_password_hash()
+
+        assert is_password_usable(hashed) is False
+        assert verify_password("anything-at-all", hashed) is False
+        assert verify_password(hashed, hashed) is False
+
+    def test_real_hash_is_usable(self) -> None:
+        """A bcrypt hash is a usable password."""
+        assert is_password_usable(generate_password_hash("password123")) is True
 
 
 # JWT edge cases
@@ -732,3 +879,37 @@ class TestGoogleOAuthStateHasNoSharedCooldown:
         assert not any(
             "rate_limit" in str(call) for call in mock_redis.set.await_args_list
         )
+
+
+class TestPasswordByteLimit:
+    """Passwords are bounded by bcrypt's 72-byte ceiling, not a character count."""
+
+    def test_multibyte_password_within_byte_limit_hashes(self) -> None:
+        """A Greek password under the byte ceiling still hashes and verifies."""
+        password = "Κωδικός1"
+        assert len(password.encode()) <= MAX_PASSWORD_BYTES
+        hashed = generate_password_hash(password)
+        assert verify_password(password, hashed) is True
+
+    def test_multibyte_password_over_byte_limit_raises_value_error(self) -> None:
+        """A Greek password over 72 bytes is rejected before reaching bcrypt.
+
+        It is only 42 characters, so a character-based guard would let it
+        through and bcrypt would raise, surfacing as a 500.
+        """
+        password = "Κωδικός" * 6
+        assert len(password) < 128
+        assert len(password.encode()) > MAX_PASSWORD_BYTES
+        with pytest.raises(ValueError, match="bytes"):
+            generate_password_hash(password)
+
+    def test_verify_password_returns_false_for_over_long_candidate(self) -> None:
+        """Verification of an over-long candidate is False, never an exception."""
+        hashed = generate_password_hash("correct horse")
+        assert verify_password("Κωδικός" * 6, hashed) is False
+
+    def test_ascii_password_at_byte_limit_hashes(self) -> None:
+        """Exactly 72 ASCII bytes is accepted, the boundary is inclusive."""
+        password = "a" * MAX_PASSWORD_BYTES
+        hashed = generate_password_hash(password)
+        assert verify_password(password, hashed) is True

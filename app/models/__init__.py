@@ -11,10 +11,14 @@ from app.models.audit_log import AuditAction
 from app.models.audit_log import AuditLog
 from app.models.base import BaseModel
 from app.models.base import TenantBase
+from app.models.consent_record import ConsentRecord
 from app.models.customer import Customer
+from app.models.device_token import DevicePlatform
+from app.models.device_token import DeviceToken
 from app.models.feature_flag import FeatureFlag
 from app.models.file import File
 from app.models.graveyard import Graveyard
+from app.models.notification_preference import NotificationPreference
 from app.models.oauth_account import OAuthAccount
 from app.models.oauth_account import OAuthProvider
 from app.models.order import Order
@@ -37,10 +41,14 @@ __all__ = [
     "AuditLog",
     "BaseModel",
     "Customer",
+    "DevicePlatform",
+    "DeviceToken",
     "FeatureFlag",
     "FrequentItemset",
     "File",
     "Graveyard",
+    "ConsentRecord",
+    "NotificationPreference",
     "OAuthAccount",
     "OAuthProvider",
     "Order",

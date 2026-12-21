@@ -21,12 +21,17 @@ RUN apk add --no-cache libpq ca-certificates tzdata curl \
     && mkdir -p /var/lib/celery \
     && chown appuser:appuser /var/lib/celery
 
-COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
-COPY --chown=appuser:appuser pyproject.toml uv.lock alembic.ini ./
-COPY --chown=appuser:appuser app/ ./app/
-COPY --chown=appuser:appuser scripts/ ./scripts/
-COPY --chown=appuser:appuser templates/ ./templates/
-COPY --chown=appuser:appuser migrations/ ./migrations/
+COPY --from=builder /app/.venv /app/.venv
+COPY pyproject.toml uv.lock alembic.ini ./
+COPY app/ ./app/
+COPY scripts/ ./scripts/
+COPY templates/ ./templates/
+COPY migrations/ ./migrations/
+
+# The commit this image is built from, reported by `/health` and attached to
+# every Sentry event. Build with `--build-arg RELEASE=$(git rev-parse --short HEAD)`.
+ARG RELEASE=development
+ENV RELEASE=$RELEASE
 
 ENV PATH="/app/.venv/bin:$PATH"
 ENV PYTHONPATH=/app
@@ -46,4 +51,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -f http://localhost:8000/api/v1/ready || exit 1
 
-CMD ["fastapi", "run", "app/main.py", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["fastapi", "run", "--host", "0.0.0.0", "--port", "8000"]

@@ -19,6 +19,7 @@ from app.core.search import build_fts_condition
 from app.core.search import build_trigram_condition
 from app.core.search import choose_mode
 from app.core.search import fts_rank_expr
+from app.core.search import trigram_rank_expr
 
 
 class SearchMixin:
@@ -30,11 +31,12 @@ class SearchMixin:
     """
 
     def _apply_search_filters(self, query, filters: dict[str, Any] | None):  # noqa: ANN001, ANN202
-        """Apply equality filters to a search query.
+        """Apply filters to a search query.
 
-        Mirrors `BaseRepository.list`: only real model attributes are
-        considered, and a `None` value means "not filtering on this",
-        not "match NULL".
+        Built by `BaseRepository._filter_conditions` rather than here, so
+        a filter mapping means the same thing whichever method a caller
+        reached for. This built its own equality conditions once and
+        silently lost set matching when that was added to the base.
 
         Args:
             query: The select to narrow.
@@ -43,15 +45,40 @@ class SearchMixin:
         Returns:
             The query, narrowed if there was anything to narrow by.
         """
-        if not filters:
-            return query
-
-        conditions = [
-            getattr(self.model, field) == value
-            for field, value in filters.items()
-            if value is not None and hasattr(self.model, field)
-        ]
+        conditions = self._filter_conditions(filters)
         return query.where(and_(*conditions)) if conditions else query
+
+    async def _fetch_page(
+        self,
+        query,  # noqa: ANN001
+        count_query,  # noqa: ANN001
+        skip: int,
+        limit: int,
+    ) -> tuple[list[Any], int]:
+        """Read a page of matches and the total from a single query.
+
+        The total rides along on every row as `count(*) OVER ()`, so the
+        matches are found once. A separate count query searched the table a
+        second time for every page. Only a page past the end, which has no
+        row to carry the total, still runs `count_query`.
+
+        Args:
+            query: A select of the model and `count(*) OVER ()`.
+            count_query: The same search as a plain count.
+            skip: Number of matching rows to skip.
+            limit: Maximum number of rows to return.
+
+        Returns:
+            Tuple containing matched records and total count.
+        """
+        result = await self.session.execute(query.offset(skip).limit(limit))
+        rows = result.all()
+        if rows:
+            return [row[0] for row in rows], rows[0][1]
+        if not skip:
+            return [], 0
+        count_result = await self.session.execute(count_query)
+        return [], count_result.scalar() or 0
 
     async def search_fts(
         self,
@@ -100,7 +127,11 @@ class SearchMixin:
         ]
         rank_expr = sum(rank_values[1:], rank_values[0])
 
-        query = select(self.model).where(search_filter).order_by(rank_expr.desc())
+        query = (
+            select(self.model, func.count().over())
+            .where(search_filter)
+            .order_by(rank_expr.desc(), self.model.id)
+        )
         count_query = select(func.count()).select_from(self.model).where(search_filter)
 
         query = self._apply_tenant_filter(query)
@@ -110,14 +141,7 @@ class SearchMixin:
         query = self._apply_search_filters(query, filters)
         count_query = self._apply_search_filters(count_query, filters)
 
-        count_result = await self.session.execute(count_query)
-        total = count_result.scalar() or 0
-
-        query = query.offset(skip).limit(limit)
-        result = await self.session.execute(query)
-        records = result.scalars().all()
-
-        return list(records), total
+        return await self._fetch_page(query, count_query, skip, limit)
 
     async def search_trigram(
         self,
@@ -159,7 +183,21 @@ class SearchMixin:
 
         search_filter = or_(*conditions)
 
-        query = select(self.model).where(search_filter)
+        # Best match first, across fields. `greatest()` skips the score of
+        # a NULL column, and the ID keeps equal scores in the same order on
+        # every page.
+        rank_expr = func.greatest(
+            *(
+                trigram_rank_expr(getattr(self.model, field), query_str)
+                for field in fields
+                if hasattr(self.model, field)
+            )
+        )
+        query = (
+            select(self.model, func.count().over())
+            .where(search_filter)
+            .order_by(rank_expr.desc(), self.model.id)
+        )
         count_query = select(func.count()).select_from(self.model).where(search_filter)
 
         query = self._apply_tenant_filter(query)
@@ -169,14 +207,7 @@ class SearchMixin:
         query = self._apply_search_filters(query, filters)
         count_query = self._apply_search_filters(count_query, filters)
 
-        count_result = await self.session.execute(count_query)
-        total = count_result.scalar() or 0
-
-        query = query.offset(skip).limit(limit)
-        result = await self.session.execute(query)
-        records = result.scalars().all()
-
-        return list(records), total
+        return await self._fetch_page(query, count_query, skip, limit)
 
     async def search_combined(
         self,

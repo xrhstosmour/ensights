@@ -5,7 +5,6 @@ Exposes the nested region-then-customer clustering as a tree.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Annotated
 from typing import Any
 
@@ -16,6 +15,7 @@ from fastapi import status
 
 from app.analysis.clustering import ClusterNode
 from app.core.logging import get_logger
+from app.core.moments import Moment
 from app.dependencies import CurrentUser
 from app.dependencies import SessionDependency
 from app.schemas.segmentation import SegmentationResponse
@@ -61,8 +61,8 @@ async def segmentation(
     _current_user: CurrentUser,
     minimum_k: Annotated[int, Query(ge=2, le=10)] = 2,
     maximum_k: Annotated[int, Query(ge=2, le=10)] = 6,
-    start: Annotated[datetime | None, Query()] = None,
-    end: Annotated[datetime | None, Query()] = None,
+    start: Annotated[Moment | None, Query()] = None,
+    end: Annotated[Moment | None, Query()] = None,
 ) -> SegmentationResponse:
     """Run the nested segmentation.
 

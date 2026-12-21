@@ -11,15 +11,18 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter
-from fastapi import Depends
 from fastapi import HTTPException
+from fastapi import Query
 from fastapi import status
 from fastapi.requests import Request
 from fastapi.responses import Response
 
+from app.api.reauthentication import ProofDependency
+from app.api.reauthentication import require_reauthentication
 from app.core.logging import get_logger
 from app.core.pagination import PAGINATION_HEADERS_SPEC
 from app.core.pagination import PaginatedResponse
+from app.dependencies import AuthTimeDependency
 from app.dependencies import CurrentUser
 from app.dependencies import SessionDependency
 from app.dependencies import SuperuserUser
@@ -44,7 +47,7 @@ logger = get_logger("api.users")
     description="List all users with pagination and filtering. Admin only.",
 )
 async def list_users(
-    parameters: Annotated[UserListParameters, Depends()],
+    parameters: Annotated[UserListParameters, Query()],
     current_user: SuperuserUser,
     session: SessionDependency,
     request: Request,
@@ -101,14 +104,38 @@ async def get_me(current_user: CurrentUser) -> UserResponse:
     "/me",
     response_model=UserResponse,
     summary="Update current user",
-    description="Update the currently authenticated user's profile.",
+    description=(
+        "Update the currently authenticated user's profile. Changing the email "
+        "or the password needs `current_password` when the account has one and "
+        "`totp_code` when 2FA is on. An account with neither changes its email "
+        "after a sign in less than ten minutes old."
+    ),
 )
 async def update_me(
     data: UserUpdateMe,
     current_user: CurrentUser,
     session: SessionDependency,
+    auth_time: AuthTimeDependency,
 ) -> UserResponse:
-    """Update current user's profile."""
+    """Update current user's profile.
+
+    An email or password change goes through the same step-up check as
+    deleting the account, asking for the password as well when 2FA is on.
+    The address decides where a password reset goes and a new password
+    signs every session out, so with 2FA on, a session and the password
+    alone must not be enough for either.
+    """
+    email_changing = data.email is not None and data.email != current_user.email
+    # One check covers both changes, a second would find the code used.
+    if email_changing or data.new_password is not None:
+        await require_reauthentication(
+            session,
+            current_user,
+            data.current_password,
+            data.totp_code,
+            auth_time,
+            with_password=True,
+        )
     service = UserService(session)
     try:
         user = await service.update_profile(current_user, data)
@@ -125,12 +152,16 @@ async def update_me(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete own account",
     description=(
-        "Permanently delete the authenticated user's account (GDPR Article 17)."
+        "Permanently delete the authenticated user's account (GDPR Article 17). "
+        "Needs fresh proof in the JSON body, the authenticator code when 2FA "
+        "is on, else the password, else a sign in less than ten minutes old."
     ),
 )
 async def delete_me(
     current_user: CurrentUser,
     session: SessionDependency,
+    auth_time: AuthTimeDependency,
+    proof: ProofDependency,
 ) -> None:
     """Self-service account deletion (right to erasure).
 
@@ -139,6 +170,9 @@ async def delete_me(
     irreversible from the user's perspective and is logged for
     compliance.
     """
+    await require_reauthentication(
+        session, current_user, proof.password, proof.totp_code, auth_time
+    )
     service = UserService(session)
     await service.delete_me(current_user)
 

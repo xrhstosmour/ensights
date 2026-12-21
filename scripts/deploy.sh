@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Deploy this project to a server over SSH.
+# Usage: ./scripts/deploy.sh <user@host> <domain-or-ip> [options]
+#
+#   -p, --port PORT           SSH port, 22 by default
+#   -i, --identity FILE       SSH private key
+#   -e, --environment FILE    production settings, .env.production by default
+#
+# Copies the project to ~/ensights on the server, without the git
+# history, local environments or development settings, puts the production
+# settings beside it readable by the login user only, then builds and starts
+# the whole stack there and waits until every container reports healthy.
+#
+# With a domain, `Traefik` requests a `Let's Encrypt` certificate for it,
+# so its DNS has to point at the server first. With an IP address the stack
+# runs on `Traefik`'s own certificate, enough to try a server out, not to
+# serve real clients.
+#
+# The server needs Docker and Compose for the login user, rootless or not,
+# and rsync. Nothing here needs root on the server.
+
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$PROJECT_DIR"
+
+# shellcheck source-path=SCRIPTDIR source=remote.sh
+. "$PROJECT_DIR/scripts/remote.sh"
+
+usage() {
+    sed -n '4,9p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+TARGET="${1:-}"
+ADDRESS="${2:-}"
+[ -n "$TARGET" ] && [ -n "$ADDRESS" ] || usage
+shift 2
+
+SSH_PORT=22
+IDENTITY=""
+ENVIRONMENT_FILE=".env.production"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -p|--port) SSH_PORT="$2"; shift 2 ;;
+        -i|--identity) IDENTITY="$2"; shift 2 ;;
+        -e|--environment) ENVIRONMENT_FILE="$2"; shift 2 ;;
+        *) usage ;;
+    esac
+done
+
+REMOTE_DIRECTORY="ensights"
+
+# A domain gets a certificate, an address cannot.
+if [[ "$ADDRESS" =~ ^[0-9.]+$ || "$ADDRESS" == *:* ]]; then
+    MODE="address"
+elif [[ "$ADDRESS" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+    MODE="domain"
+else
+    error "$ADDRESS is neither a lowercase domain nor an IP address."
+fi
+connect "$TARGET" "$SSH_PORT" "$IDENTITY"
+
+# Preflight, everything that can be checked before touching the server.
+command -v rsync >/dev/null 2>&1 || error "rsync is required."
+[ -d containers ] || error "No containers/ directory, run ./scripts/setup.sh first."
+[ -f "$ENVIRONMENT_FILE" ] || error "No $ENVIRONMENT_FILE. Copy .env.example, fill in production values, and keep it out of git."
+
+# Placeholders left in the production settings, by name, never by value.
+placeholders=$(grep -E '^[A-Z0-9_]+=(your-|replace-|changeme)' "$ENVIRONMENT_FILE" | cut -d= -f1 || true)
+[ -z "$placeholders" ] || error "$ENVIRONMENT_FILE still has placeholder values for: $(echo "$placeholders" | tr '\n' ' ')"
+if grep -qE '^ENVIRONMENT=(local|development)$' "$ENVIRONMENT_FILE"; then
+    error "$ENVIRONMENT_FILE sets ENVIRONMENT for development, set it to production."
+fi
+
+# The settings that go to the server, with this deployment's address. Built
+# in a private temporary file and removed however the script ends.
+STAGING="$(mktemp -d)"
+trap 'rm -rf "$STAGING"' EXIT
+chmod 700 "$STAGING"
+
+cp "$ENVIRONMENT_FILE" "$STAGING/.env"
+chmod 600 "$STAGING/.env"
+set_value APP_DOMAIN "$ADDRESS" "$STAGING/.env"
+if [ "$MODE" = "domain" ]; then
+    set_value TRAEFIK_CERTIFICATE_RESOLVER le "$STAGING/.env"
+    set_value TRAEFIK_TLS_OPTIONS "" "$STAGING/.env"
+else
+    set_value TRAEFIK_CERTIFICATE_RESOLVER "" "$STAGING/.env"
+    # A request to an IP address carries no server name, which strict SNI
+    # refuses.
+    set_value TRAEFIK_TLS_OPTIONS default "$STAGING/.env"
+fi
+
+# The dashboard login, hashed from the production password rather than
+# shipping the one `setup.sh` made for this machine.
+HTPASSWD="containers/networking/proxies/traefik/secrets/.htpasswd"
+if [ -f "$HTPASSWD" ]; then
+    password=$(sed -n 's/^TRAEFIK_DASHBOARD_PASSWORD=//p' "$ENVIRONMENT_FILE" | head -1 | tr -d '"')
+    [ -n "$password" ] || error "$ENVIRONMENT_FILE has no TRAEFIK_DASHBOARD_PASSWORD for the dashboard login."
+    hash=$(printf '%s' "$password" | openssl passwd -6 -stdin) || error "openssl could not hash the dashboard password."
+    printf 'admin:%s\n' "$hash" > "$STAGING/.htpasswd"
+    unset password hash
+fi
+
+# Development tools stay on this machine. They are dropped from the
+# server's copy of the stack, so they neither run there nor need settings.
+grep -vE 'containers/(email/mailpit|databases/manage/(pgadmin4|redis_commander))/' \
+    docker-compose.yml > "$STAGING/docker-compose.yml"
+
+info "Checking $TARGET."
+remote "command -v rsync >/dev/null && docker compose version >/dev/null" ||
+    error "$TARGET needs rsync, and Docker with Compose for its login user."
+
+info "Copying the project to $TARGET:~/$REMOTE_DIRECTORY."
+# Excluded paths are also kept on the server, so the certificates `Traefik`
+# has issued and the settings survive every deploy. Files are readable by
+# all, the services' own users map to other user IDs than the owner, and
+# the home directory above keeps everyone else out. The `RabbitMQ` CA private
+# key is never sent, and a copy a past deploy left on the server is deleted,
+# it only signs certificates on the machine that ran setup and
+# nothing at runtime reads it. The server key has to stay readable to the
+# broker's own user, whose ID differs from the deploy user's.
+#
+# Certificates and keys are git ignored, `setup.sh` makes them on one machine.
+# They are protected from `--delete` but still sent when present, so a deploy
+# from a checkout without them, the GitHub workflow, leaves the server's alone.
+# Without that, the broker's bind mounts would turn into directories.
+rsync -az --delete --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r \
+    -e "ssh ${SSH_OPTIONS[*]}" \
+    --exclude='.git/' --exclude='.venv/' --exclude='__pycache__/' \
+    --exclude='.mypy_cache/' --exclude='.pytest_cache/' --exclude='.ruff_cache/' \
+    --exclude='htmlcov/' --exclude='.coverage' --exclude='node_modules/' \
+    --exclude='.env' --exclude='.env.*' --exclude='backups/' \
+    --exclude='deploy/backup.env' --exclude='deploy/ssh/' --exclude='/.releases' \
+    --exclude='acme.json' --exclude='.htpasswd' --filter='H ca_key.pem' --filter='R ca_key.pem' \
+    --filter='P *.pem' --filter='P *.key' --filter='P *.crt' --exclude='/docker-compose.yml' \
+    ./ "$TARGET:$REMOTE_DIRECTORY/"
+rsync -az -e "ssh ${SSH_OPTIONS[*]}" --chmod=F644 "$STAGING/docker-compose.yml" "$TARGET:$REMOTE_DIRECTORY/docker-compose.yml"
+
+# The settings readable by the login user only, unlike the rest.
+rsync -az -e "ssh ${SSH_OPTIONS[*]}" --chmod=F600 "$STAGING/.env" "$TARGET:$REMOTE_DIRECTORY/.env"
+if [ -f "$STAGING/.htpasswd" ]; then
+    rsync -az -e "ssh ${SSH_OPTIONS[*]}" --chmod=F644 "$STAGING/.htpasswd" "$TARGET:$REMOTE_DIRECTORY/$HTPASSWD"
+fi
+
+RELEASE="$(git rev-parse --short HEAD 2>/dev/null || echo development)"
+
+info "Building and starting the stack, release $RELEASE."
+# shellcheck disable=SC2087 # Expanded here on purpose, the values are checked above.
+remote bash -s <<EOF
+set -euo pipefail
+cd "$REMOTE_DIRECTORY"
+
+# Rootless Docker serves its socket from the user's runtime directory, and
+# Traefik mounts whichever socket this daemon listens on.
+socket=\$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+socket=\${socket#unix://}
+grep -v '^DOCKER_SOCKET=' .env > .env.next || true
+printf 'DOCKER_SOCKET=%s\n' "\$socket" >> .env.next
+mv .env.next .env
+chmod 600 .env
+
+$COMPOSE config --quiet
+RELEASE=$RELEASE $COMPOSE build --build-arg RELEASE=$RELEASE
+
+# Load the settings in a throwaway container first. The application refuses
+# settings it cannot run on, and finding that out by starting it would mean
+# the running containers were already replaced by ones that crash. Its
+# input is closed, or it would read the rest of this script as its own.
+if ! $COMPOSE run --rm --no-deps -T app python -c 'import app.core.settings' </dev/null >/dev/null 2>settings-error.log; then
+    # The message only, never the settings values pydantic echoes after it.
+    grep -iE 'error' settings-error.log | sed 's/ \[type=.*\$//' | tail -n 3 >&2
+    rm -f settings-error.log
+    echo "The new settings are rejected, the running stack was left as it was." >&2
+    exit 1
+fi
+rm -f settings-error.log
+
+$COMPOSE up -d --remove-orphans --wait --wait-timeout 300
+
+# Only a release that came up healthy is kept to roll back to, and its images
+# keep their tag, so the prune below leaves them.
+COMPOSE="$COMPOSE" bash scripts/releases.sh record $RELEASE
+docker image prune -f >/dev/null
+$COMPOSE ps --format 'table {{.Service}}\t{{.Status}}'
+EOF
+
+# The self-signed certificate on an IP address is expected, not trusted.
+CURL=(curl -fsS -o /dev/null --max-time 10)
+if [ "$MODE" = "address" ]; then
+    CURL+=(--insecure)
+fi
+info "Waiting for https://$ADDRESS to answer, the first certificate can take a minute."
+for _ in $(seq 1 24); do
+    if "${CURL[@]}" "https://$ADDRESS/api/v1/ready"; then
+        info "Deployed, https://$ADDRESS/api/v1/ready answers."
+        if [ "$MODE" = "address" ]; then
+            warn "It runs on a self-signed certificate, clients will refuse it. Deploy with a domain to serve real traffic."
+        fi
+        exit 0
+    fi
+    sleep 5
+done
+error "The stack is healthy on the server, but https://$ADDRESS/api/v1/ready does not answer. Check that DNS points at the server and ports 80 and 443 are open."

@@ -8,6 +8,8 @@ password reset, and Google OAuth state management.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import io
 import secrets
 import string
@@ -15,6 +17,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import Any
+from typing import cast
 from uuid import UUID
 
 import bcrypt
@@ -25,6 +28,7 @@ import qrcode.constants
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from app.core.encryption import crypto
 from app.core.logging import get_logger
 from app.core.settings import settings
 
@@ -32,6 +36,10 @@ logger = get_logger("core.security")
 
 # Password hashing configuration.
 # Using bcrypt directly as it's well-audited and production-proven.
+
+# bcrypt refuses any secret longer than 72 bytes rather than silently
+# truncating it, so this is a hard ceiling, not a policy choice.
+MAX_PASSWORD_BYTES: int = 72
 
 
 def generate_password_hash(password: str) -> str:
@@ -47,15 +55,27 @@ def generate_password_hash(password: str) -> str:
         Bcrypt hash string suitable for storage
 
     Raises:
-        ValueError: If password exceeds 128 characters (bcrypt truncates at 72 bytes)
+        ValueError: If the password exceeds `MAX_PASSWORD_BYTES` once encoded
+            as UTF-8.
 
     Note:
         bcrypt is intentionally slow (cost factor) to resist brute force attacks.
         The default cost factor takes ~250ms per hash on modern hardware.
+
+        The limit is counted in UTF-8 bytes, not characters, because that is
+        what bcrypt itself enforces. Any non-ASCII character costs more than
+        one byte, so a 42-character Greek password is already 84 bytes and
+        bcrypt raises on it. Checking `len(password)` instead let such a
+        password pass this guard and blow up inside `bcrypt.hashpw`, which
+        surfaced as a 500 rather than a validation error.
     """
-    if len(password) > 128:
-        raise ValueError("Password exceeds maximum length of 128 characters")
-    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+    encoded = password.encode()
+    if len(encoded) > MAX_PASSWORD_BYTES:
+        raise ValueError(
+            f"Password exceeds maximum length of {MAX_PASSWORD_BYTES} bytes "
+            "when encoded as UTF-8"
+        )
+    return bcrypt.hashpw(encoded, bcrypt.gensalt()).decode()
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -69,9 +89,25 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         hashed_password: Previously stored hash to compare against
 
     Returns:
-        True if password matches, False otherwise
+        True if password matches, False otherwise.
+
+    Note:
+        An over-long candidate returns False rather than raising. bcrypt
+        rejects anything over `MAX_PASSWORD_BYTES`, and since no stored hash
+        can have been produced from such a password it cannot be a match.
+        Letting the `ValueError` escape would turn a failed login into a 500
+        and, on the `DUMMY_PASSWORD_HASH` path, break the timing-attack
+        protection that path exists to provide.
     """
-    return bcrypt.checkpw(plain_password.encode(), hashed_password.encode())
+    encoded = plain_password.encode()
+    if len(encoded) > MAX_PASSWORD_BYTES:
+        return False
+    if not is_password_usable(hashed_password):
+        # Spend the same time as a real check, so response time does not
+        # tell a caller which accounts have no password.
+        bcrypt.checkpw(encoded, DUMMY_PASSWORD_HASH.encode())
+        return False
+    return bcrypt.checkpw(encoded, hashed_password.encode())
 
 
 # Dummy hash for timing attack prevention.
@@ -80,11 +116,57 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 # Any valid bcrypt hash works here, the actual value is not a secret.
 DUMMY_PASSWORD_HASH: str = generate_password_hash(secrets.token_urlsafe(32))
 
+# Marks a stored hash that no password can match, the same convention Unix
+# and Django use. Accounts made by a social sign in, and accounts a link
+# just neutralized, carry one. Accounts created before the marker existed
+# kept a bcrypt hash of a random value, which cannot be told apart from a
+# real one.
+UNUSABLE_PASSWORD_PREFIX = "!"
+
+
+def generate_unusable_password_hash() -> str:
+    """Return a stored value that no password verifies against.
+
+    Returns:
+        A random string carrying `UNUSABLE_PASSWORD_PREFIX`.
+    """
+    return UNUSABLE_PASSWORD_PREFIX + secrets.token_urlsafe(32)
+
+
+def is_password_usable(hashed_password: str) -> bool:
+    """Report whether a stored hash can ever match a password.
+
+    Args:
+        hashed_password: The value stored on the account.
+
+    Returns:
+        False for a value made by `generate_unusable_password_hash`.
+    """
+    return not hashed_password.startswith(UNUSABLE_PASSWORD_PREFIX)
+
 
 # JWT Token Management.
 
 ALGORITHM = settings.ALGORITHM
 _JWT_BLACKLIST_PREFIX = "jwt_blacklist"
+
+
+def _database_claim() -> dict[str, str]:
+    """The claim naming the database a token was issued against.
+
+    Both databases sign with the same `SECRET_KEY`, and the additional one
+    is often seeded from production with the same user IDs, so a token from
+    one would otherwise be accepted by the other. Only tokens issued against
+    the additional database carry it, so every main database token stays
+    exactly as it was.
+    """
+    # Imported here, `app.database` imports the core package this is part of.
+    from app.database import ADDITIONAL_DATABASE_MODE
+    from app.database import database_mode_variable
+
+    if database_mode_variable.get() == ADDITIONAL_DATABASE_MODE:
+        return {"db": ADDITIONAL_DATABASE_MODE}
+    return {}
 
 
 def create_access_token(
@@ -120,6 +202,7 @@ def create_access_token(
         "type": "access",
         "iat": datetime.now(UTC),
         "jti": secrets.token_urlsafe(16),
+        **_database_claim(),
     }
 
     if additional_claims:
@@ -157,6 +240,7 @@ def create_refresh_token(
         "type": "refresh",
         "iat": datetime.now(UTC),
         "jti": secrets.token_urlsafe(16),
+        **_database_claim(),
     }
 
     if additional_claims:
@@ -179,9 +263,15 @@ def decode_token(token: str) -> dict[str, Any]:
 
     Raises:
         jwt.ExpiredSignatureError: If token has expired
-        jwt.InvalidTokenError: If token is invalid
+        jwt.InvalidTokenError: If token is invalid, or was issued against
+            the other database than this request is routed to
     """
-    return jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+    payload: dict[str, Any] = jwt.decode(
+        token, settings.SECRET_KEY, algorithms=[ALGORITHM]
+    )
+    if payload.get("db", "") != _database_claim().get("db", ""):
+        raise jwt.InvalidTokenError("Token was issued for another database")
+    return payload
 
 
 async def blacklist_token(token_identifier: str, expires_at: datetime) -> None:
@@ -305,9 +395,53 @@ def generate_api_key(prefix: str = API_KEY_PREFIX) -> tuple[str, str]:
     )
 
     full_key = f"{prefix}_{random_part}"
-    hashed_key = generate_password_hash(full_key)
+    hashed_key = hash_api_key(full_key)
 
     return full_key, hashed_key
+
+
+API_KEY_HASH_PREFIX = "sha256:"
+
+
+def hash_api_key(key: str) -> str:
+    """Hash an API key for storage.
+
+    SHA-256 rather than bcrypt. A password needs a slow hash because people
+    pick guessable ones, but these keys are long random secrets, so a fast
+    hash leaves nothing to guess while bcrypt cost a full check, about a
+    quarter of a second of CPU, on every API-key request. Unkeyed, so
+    rotating `CRYPTO_KEY` or `SECRET_KEY` does not invalidate every key.
+
+    Args:
+        key: The full API key.
+
+    Returns:
+        The hex digest, prefixed with `sha256:`.
+    """
+    return API_KEY_HASH_PREFIX + hashlib.sha256(key.encode()).hexdigest()
+
+
+# Compared against when no key matches, so an unknown key ID takes as long
+# as a known one.
+DUMMY_API_KEY_HASH: str = hash_api_key(secrets.token_urlsafe(32))
+
+
+def is_legacy_api_key_hash(stored: str) -> bool:
+    """Whether a stored key hash is bcrypt, from before `hash_api_key`."""
+    return not stored.startswith(API_KEY_HASH_PREFIX)
+
+
+def verify_api_key(key: str, stored: str) -> bool:
+    """Check an API key against its stored SHA-256 hash.
+
+    Args:
+        key: The full API key presented.
+        stored: The stored hash, from `hash_api_key`.
+
+    Returns:
+        Whether they match, compared in constant time.
+    """
+    return hmac.compare_digest(hash_api_key(key), stored)
 
 
 def generate_api_key_id() -> str:
@@ -380,20 +514,86 @@ async def _check_token_rate_limit(
 
 
 # Single-use Redis-backed token configuration.
+#
+# Each token lives at `{prefix}:{token}`. A second key, `{prefix}:user:{id}`,
+# points back at the user's live token, so issuing a new one deletes the one
+# it replaces and `purge_user_tokens` can revoke them all. A token is URL-safe
+# base64 and never contains a colon, so the two key shapes cannot collide.
 
 # Email verification.
 _EMAIL_VERIFICATION_PREFIX = "email_verification"
 
+# Password reset.
+_PASSWORD_RESET_PREFIX = "password_reset"
 
-async def create_email_verification_token(user_id: UUID) -> str:
+# Magic link (passwordless login).
+_MAGIC_LINK_PREFIX = "magic_link"
+
+_USER_TOKEN_PREFIXES = (
+    _EMAIL_VERIFICATION_PREFIX,
+    _PASSWORD_RESET_PREFIX,
+    _MAGIC_LINK_PREFIX,
+)
+
+
+async def _store_user_token(
+    redis_client, prefix: str, user_id: UUID, ttl_seconds: int, value: str
+) -> str:
+    """Store a fresh token for a user, deleting the one it replaces.
+
+    Args:
+        redis_client: Redis client instance.
+        prefix: Token purpose prefix.
+        user_id: Owner of the token.
+        ttl_seconds: Lifetime of the token and of its index key.
+        value: What the token resolves to.
+
+    Returns:
+        Opaque URL-safe token string (32 bytes, base64url encoded).
+    """
+    index_key = f"{prefix}:user:{user_id}"
+    previous: str | None = await redis_client.getdel(index_key)
+    if previous:
+        await redis_client.delete(f"{prefix}:{previous}")
+
+    token = secrets.token_urlsafe(32)
+    await redis_client.setex(f"{prefix}:{token}", ttl_seconds, value)
+    await redis_client.setex(index_key, ttl_seconds, token)
+    return token
+
+
+async def purge_user_tokens(user_id: UUID) -> None:
+    """Revoke every outstanding email verification, reset and magic link token.
+
+    Called when a credential or the email address changes, so a link
+    mailed before the change cannot be used after it. A Redis outage
+    raises rather than being swallowed, the caller's transaction then
+    rolls back and the change is not half applied.
+
+    Args:
+        user_id: User whose tokens are revoked.
+    """
+    from app.core.cache import get_redis
+
+    redis = await get_redis()
+    for prefix in _USER_TOKEN_PREFIXES:
+        previous = cast(str | None, await redis.getdel(f"{prefix}:user:{user_id}"))
+        if previous:
+            await redis.delete(f"{prefix}:{previous}")
+
+
+async def create_email_verification_token(user_id: UUID, email: str) -> str:
     """Create a single-use email verification token stored in Redis.
 
     Generates a cryptographically secure random token and stores a
-    mapping of token → user_id with a 24-hour TTL. The token is
-    consumed (deleted) on first successful verification.
+    mapping of token to user_id and a hash of `email` with a 24-hour TTL.
+    The token is consumed (deleted) on first successful verification. A
+    newer token replaces the previous one.
 
     Args:
         user_id: UUID of the user whose email is being verified.
+        email: The address the link is mailed to. Only its search hash is
+            stored, so the link proves that address and no other.
 
     Returns:
         Opaque URL-safe token string (32 bytes, base64url encoded).
@@ -406,13 +606,16 @@ async def create_email_verification_token(user_id: UUID) -> str:
     redis = await get_redis()
     await _check_token_rate_limit(redis, "email_verification", str(user_id), 60)
 
-    token = secrets.token_urlsafe(32)
-    key = f"{_EMAIL_VERIFICATION_PREFIX}:{token}"
-    await redis.setex(key, settings.EMAIL_VERIFICATION_TOKEN_TTL_SECONDS, str(user_id))
-    return token
+    return await _store_user_token(
+        redis,
+        _EMAIL_VERIFICATION_PREFIX,
+        user_id,
+        settings.EMAIL_VERIFICATION_TOKEN_TTL_SECONDS,
+        f"{user_id}:{crypto.hash_for_search(email)}",
+    )
 
 
-async def verify_email_verification_token(token: str) -> UUID | None:
+async def verify_email_verification_token(token: str) -> tuple[UUID, str] | None:
     """Consume and validate an email verification token.
 
     Deletes the token from Redis immediately after retrieval to enforce
@@ -422,7 +625,9 @@ async def verify_email_verification_token(token: str) -> UUID | None:
         token: Opaque token string received from the verification email.
 
     Returns:
-        User UUID if the token is valid and unexpired, None otherwise.
+        The user UUID and the search hash of the address the link was
+        mailed to if the token is valid and unexpired, None otherwise. The
+        caller must compare the hash with the account's current address.
     """
     from app.core.cache import get_redis
 
@@ -430,16 +635,16 @@ async def verify_email_verification_token(token: str) -> UUID | None:
     key = f"{_EMAIL_VERIFICATION_PREFIX}:{token}"
 
     # Atomic get-and-delete ensures single-use semantics with no race window.
-    user_id_str: str | None = await redis.getdel(key)
+    stored = cast(str | None, await redis.getdel(key))
 
-    if not user_id_str:
+    if not stored:
         return None
 
-    return UUID(user_id_str)
-
-
-# Password reset.
-_PASSWORD_RESET_PREFIX = "password_reset"
+    user_id_str, _, email_hash = stored.partition(":")
+    try:
+        return UUID(user_id_str), email_hash
+    except ValueError:
+        return None
 
 
 async def create_password_reset_token(user_id: UUID) -> str:
@@ -447,7 +652,8 @@ async def create_password_reset_token(user_id: UUID) -> str:
 
     Generates a cryptographically secure random token and stores a
     mapping of token → user_id with a 1-hour TTL. The token is
-    consumed (deleted) when the password is successfully reset.
+    consumed (deleted) when the password is successfully reset. A newer
+    token replaces the previous one.
 
     Args:
         user_id: UUID of the user requesting a password reset.
@@ -463,10 +669,13 @@ async def create_password_reset_token(user_id: UUID) -> str:
     redis = await get_redis()
     await _check_token_rate_limit(redis, "password_reset", str(user_id), 60)
 
-    token = secrets.token_urlsafe(32)
-    key = f"{_PASSWORD_RESET_PREFIX}:{token}"
-    await redis.setex(key, settings.PASSWORD_RESET_TOKEN_TTL_SECONDS, str(user_id))
-    return token
+    return await _store_user_token(
+        redis,
+        _PASSWORD_RESET_PREFIX,
+        user_id,
+        settings.PASSWORD_RESET_TOKEN_TTL_SECONDS,
+        str(user_id),
+    )
 
 
 async def verify_password_reset_token(token: str) -> UUID | None:
@@ -487,7 +696,7 @@ async def verify_password_reset_token(token: str) -> UUID | None:
     key = f"{_PASSWORD_RESET_PREFIX}:{token}"
 
     # Atomic get-and-delete ensures single-use semantics with no race window.
-    user_id_str: str | None = await redis.getdel(key)
+    user_id_str = cast(str | None, await redis.getdel(key))
 
     if not user_id_str:
         return None
@@ -525,13 +734,11 @@ async def create_google_oauth_state(redirect_uri: str) -> str:
     Returns:
         Opaque URL-safe state string (32 bytes, base64url encoded).
     """
-    from app.core.cache import get_redis
-
-    redis = await get_redis()
-    state = secrets.token_urlsafe(32)
-    key = f"{_GOOGLE_OAUTH_STATE_PREFIX}:{state}"
-    await redis.setex(key, settings.GOOGLE_OAUTH_STATE_TTL_SECONDS, redirect_uri)
-    return state
+    return await _create_oauth_state(
+        _GOOGLE_OAUTH_STATE_PREFIX,
+        redirect_uri,
+        settings.GOOGLE_OAUTH_STATE_TTL_SECONDS,
+    )
 
 
 async def verify_google_oauth_state(state: str) -> str | None:
@@ -547,14 +754,204 @@ async def verify_google_oauth_state(state: str) -> str | None:
         The bound `redirect_uri` if the token is valid and unexpired,
         `None` if the token is missing or already consumed.
     """
+    return await _consume_oauth_state(_GOOGLE_OAUTH_STATE_PREFIX, state)
+
+
+async def _create_oauth_state(prefix: str, redirect_uri: str, ttl: int) -> str:
+    """Store a fresh state token bound to `redirect_uri` under `prefix`."""
     from app.core.cache import get_redis
 
     redis = await get_redis()
-    key = f"{_GOOGLE_OAUTH_STATE_PREFIX}:{state}"
+    state = secrets.token_urlsafe(32)
+    await redis.setex(f"{prefix}:{state}", ttl, redirect_uri)
+    return state
+
+
+async def _consume_oauth_state(prefix: str, state: str) -> str | None:
+    """Return the `redirect_uri` bound to `state` and delete it, once."""
+    from app.core.cache import get_redis
+
+    redis = await get_redis()
 
     # Atomic get-and-delete: no race window between read and delete.
-    stored_uri: str | None = await redis.getdel(key)
+    stored_uri = cast(str | None, await redis.getdel(f"{prefix}:{state}"))
     return stored_uri
+
+
+# Sign in with Apple.
+APPLE_ISSUER = "https://appleid.apple.com"
+_APPLE_KEYS_URL = "https://appleid.apple.com/auth/keys"
+_APPLE_OAUTH_STATE_PREFIX = "apple_oauth_state"
+_APPLE_OAUTH_STATE_TTL_SECONDS = 600
+# Apple rotates its signing keys rarely, an hour of caching saves a fetch
+# per sign-in. A token naming a key not in the cache refetches early, but
+# at most once a minute, so made-up key IDs cannot turn every request into
+# a call to Apple.
+_APPLE_KEYS_TTL_SECONDS = 3600
+_APPLE_KEYS_REFETCH_SECONDS = 60
+_apple_keys: dict[str, jwt.PyJWK] = {}
+_apple_keys_fetched_at: float | None = None
+
+
+async def create_apple_oauth_state(redirect_uri: str) -> str:
+    """Create a single-use CSRF state token for the Apple web flow.
+
+    Same contract as `create_google_oauth_state`, under its own prefix so
+    a Google state cannot complete an Apple sign-in.
+
+    Args:
+        redirect_uri: The redirect URI that will be sent to Apple.
+
+    Returns:
+        Opaque URL-safe state string.
+    """
+    return await _create_oauth_state(
+        _APPLE_OAUTH_STATE_PREFIX, redirect_uri, _APPLE_OAUTH_STATE_TTL_SECONDS
+    )
+
+
+async def verify_apple_oauth_state(state: str) -> str | None:
+    """Consume an Apple CSRF state token.
+
+    Args:
+        state: CSRF state string received in the callback.
+
+    Returns:
+        The bound `redirect_uri`, `None` if missing or already consumed.
+    """
+    return await _consume_oauth_state(_APPLE_OAUTH_STATE_PREFIX, state)
+
+
+def create_apple_client_secret(client_id: str | None = None) -> str:
+    """Sign the short-lived client secret Apple's token endpoint expects.
+
+    Apple has no static client secret, it takes a JWT signed with the
+    `.p8` key from the developer account, naming the team and the client.
+
+    Args:
+        client_id: The client the secret speaks for, the app's bundle ID
+            for a code from the app. Defaults to the web Services ID.
+
+    Returns:
+        ES256 JWT valid for five minutes.
+    """
+    issued_at = int(datetime.now(UTC).timestamp())
+    return jwt.encode(
+        {
+            "iss": settings.APPLE_TEAM_ID,
+            "iat": issued_at,
+            "exp": issued_at + 300,
+            "aud": APPLE_ISSUER,
+            "sub": client_id or settings.APPLE_CLIENT_ID,
+        },
+        settings.APPLE_PRIVATE_KEY,
+        algorithm="ES256",
+        headers={"kid": settings.APPLE_KEY_ID},
+    )
+
+
+async def revoke_apple_token(refresh_token: str, client_id: str) -> None:
+    """Revoke an Apple refresh token, ending the app's authorization.
+
+    Apple expects this when an account made with Sign in with Apple is
+    deleted, the person's Apple ID then no longer lists the app.
+
+    Args:
+        refresh_token: The refresh token from the code exchange.
+        client_id: The client the token was issued to.
+
+    Raises:
+        httpx.HTTPError: If Apple cannot be reached or refuses the token.
+    """
+    import httpx
+
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.post(
+            f"{APPLE_ISSUER}/auth/revoke",
+            data={
+                "client_id": client_id,
+                "client_secret": create_apple_client_secret(client_id),
+                "token": refresh_token,
+                "token_type_hint": "refresh_token",
+            },
+        )
+    response.raise_for_status()
+
+
+async def _apple_signing_key(key_id: str) -> jwt.PyJWK | None:
+    """Return Apple's public key `key_id`, fetching the set when needed.
+
+    Raises:
+        httpx.HTTPError: If Apple's key set cannot be fetched.
+    """
+    import time
+
+    import httpx
+
+    global _apple_keys_fetched_at
+
+    now = time.monotonic()
+    age = None if _apple_keys_fetched_at is None else now - _apple_keys_fetched_at
+    stale = age is None or age > _APPLE_KEYS_TTL_SECONDS
+    unknown = key_id not in _apple_keys and (
+        age is None or age > _APPLE_KEYS_REFETCH_SECONDS
+    )
+    if stale or unknown:
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.get(_APPLE_KEYS_URL)
+        response.raise_for_status()
+        key_set = jwt.PyJWKSet.from_dict(response.json())
+        _apple_keys.clear()
+        _apple_keys.update({key.key_id: key for key in key_set.keys if key.key_id})
+        _apple_keys_fetched_at = now
+
+    return _apple_keys.get(key_id)
+
+
+async def verify_apple_identity_token(
+    token: str, audience: str, nonce: str | None = None
+) -> dict[str, Any]:
+    """Verify an Apple identity token and return its claims.
+
+    Checks the signature against Apple's published keys, the issuer, the
+    audience and the expiry. With `nonce`, also checks the token was
+    minted for it: the client sends Apple the SHA-256 of a random value
+    and the server the value itself, so a token lifted from elsewhere
+    cannot be replayed without it.
+
+    Args:
+        token: The identity token, a JWT.
+        audience: The bundle ID for the native flow, the Services ID for
+            the web flow.
+        nonce: The raw nonce the client hashed into the request, if any.
+
+    Returns:
+        The verified claims.
+
+    Raises:
+        jwt.InvalidTokenError: If any check fails.
+        httpx.HTTPError: If Apple's key set cannot be fetched.
+    """
+    key_id = jwt.get_unverified_header(token).get("kid")
+    key = await _apple_signing_key(key_id) if isinstance(key_id, str) else None
+    if key is None:
+        raise jwt.InvalidTokenError("Unknown Apple signing key.")
+
+    claims: dict[str, Any] = jwt.decode(
+        token,
+        key,
+        algorithms=["RS256"],
+        audience=audience,
+        issuer=APPLE_ISSUER,
+        options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+    )
+
+    if nonce is not None:
+        expected = hashlib.sha256(nonce.encode()).hexdigest()
+        if not hmac.compare_digest(str(claims.get("nonce", "")), expected):
+            raise jwt.InvalidTokenError("Apple nonce mismatch.")
+
+    return claims
 
 
 # TOTP / 2FA Utilities.
@@ -581,7 +978,7 @@ def build_totp_provisioning_uri(email: str, secret: str) -> str:
         otpauth:// URI string for use in authenticator apps.
     """
     totp = pyotp.TOTP(secret)
-    return totp.provisioning_uri(name=email, issuer_name=settings.PROJECT_NAME)
+    return totp.provisioning_uri(name=email, issuer_name=settings.PRODUCT_NAME)
 
 
 def generate_totp_qr_data_url(provisioning_uri: str) -> str:
@@ -643,15 +1040,12 @@ def generate_recovery_codes(count: int = 10) -> list[str]:
     return list(codes)
 
 
-# Magic link (passwordless login).
-_MAGIC_LINK_PREFIX = "magic_link"
-
-
 async def create_magic_link_token(user_id: UUID) -> str:
     """Create a single-use magic link token stored in Redis.
 
     The token expires after ``MAGIC_LINK_TOKEN_TTL_SECONDS`` and is
-    consumed (deleted) on first successful verification.
+    consumed (deleted) on first successful verification. A newer token
+    replaces the previous one.
 
     Args:
         user_id: UUID of the user requesting a login link.
@@ -667,10 +1061,13 @@ async def create_magic_link_token(user_id: UUID) -> str:
     redis = await get_redis()
     await _check_token_rate_limit(redis, "magic_link", str(user_id), 30)
 
-    token = secrets.token_urlsafe(32)
-    key = f"{_MAGIC_LINK_PREFIX}:{token}"
-    await redis.setex(key, settings.MAGIC_LINK_TOKEN_TTL_SECONDS, str(user_id))
-    return token
+    return await _store_user_token(
+        redis,
+        _MAGIC_LINK_PREFIX,
+        user_id,
+        settings.MAGIC_LINK_TOKEN_TTL_SECONDS,
+        str(user_id),
+    )
 
 
 async def verify_magic_link_token(token: str) -> UUID | None:
@@ -691,7 +1088,7 @@ async def verify_magic_link_token(token: str) -> UUID | None:
     key = f"{_MAGIC_LINK_PREFIX}:{token}"
 
     # Atomic get-and-delete ensures single-use semantics with no race window.
-    user_id_str: str | None = await redis.getdel(key)
+    user_id_str = cast(str | None, await redis.getdel(key))
 
     if not user_id_str:
         return None

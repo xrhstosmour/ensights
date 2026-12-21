@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from app.celery_app import celery_app
 from app.core.logging import get_logger
+from app.core.moments import as_utc
 
 logger = get_logger("tasks.market_basket")
 
@@ -66,8 +67,8 @@ def mine_market_baskets_task(
                 minimum_support=minimum_support,
                 minimum_confidence=minimum_confidence,
                 maximum_itemset_size=maximum_itemset_size,
-                start=datetime.fromisoformat(start) if start else None,
-                end=datetime.fromisoformat(end) if end else None,
+                start=as_utc(datetime.fromisoformat(start)) if start else None,
+                end=as_utc(datetime.fromisoformat(end)) if end else None,
             )
 
         return {

@@ -55,7 +55,9 @@ class GrowthAccountingService:
         """
         self.session = session
 
-    def _scope(self, query: Select[Any], *models: Any) -> Select[Any]:  # noqa: ANN401
+    def _scope(
+        self, query: Select[*tuple[Any, ...]], *models: Any
+    ) -> Select[*tuple[Any, ...]]:  # noqa: ANN401
         """Restrict a query to the current tenant and to live rows.
 
         Args:
@@ -118,7 +120,7 @@ class GrowthAccountingService:
         period = func.date_trunc(literal(granularity), col(Order.ordered_at)).label(
             "period"
         )
-        query: Select[Any] = (
+        query: Select[*tuple[Any, ...]] = (
             select(
                 col(Customer.external_identifier).label("customer"),
                 period,

@@ -8,7 +8,6 @@ stated assumptions held, and every response says so.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter
@@ -17,6 +16,7 @@ from fastapi import Query
 from fastapi import status
 
 from app.core.logging import get_logger
+from app.core.moments import Moment
 from app.dependencies import CurrentUser
 from app.dependencies import SessionDependency
 from app.schemas.profitability import ProfitabilityProjection
@@ -59,8 +59,8 @@ async def projection(
         str, Query(pattern="^(day|week|month|quarter|year)$")
     ] = "month",
     horizon: Annotated[int, Query(ge=0, le=24)] = 6,
-    start: Annotated[datetime | None, Query()] = None,
-    end: Annotated[datetime | None, Query()] = None,
+    start: Annotated[Moment | None, Query()] = None,
+    end: Annotated[Moment | None, Query()] = None,
 ) -> ProfitabilityProjection:
     """Project profitability forward.
 
@@ -115,8 +115,8 @@ async def customer_unit_economics(
     _current_user: CurrentUser,
     gross_margin: MarginQuery = 0.5,
     customer_acquisition_cost: AcquisitionCostQuery = 0.0,
-    start: Annotated[datetime | None, Query()] = None,
-    end: Annotated[datetime | None, Query()] = None,
+    start: Annotated[Moment | None, Query()] = None,
+    end: Annotated[Moment | None, Query()] = None,
 ) -> UnitEconomicsResponse:
     """Derive per-customer economics.
 
@@ -165,8 +165,8 @@ async def sensitivity(
     _current_user: CurrentUser,
     gross_margins: Annotated[list[float], Query()] = [0.2, 0.4, 0.6],  # noqa: B006
     acquisition_costs: Annotated[list[float], Query()] = [10.0, 25.0, 50.0],  # noqa: B006
-    start: Annotated[datetime | None, Query()] = None,
-    end: Annotated[datetime | None, Query()] = None,
+    start: Annotated[Moment | None, Query()] = None,
+    end: Annotated[Moment | None, Query()] = None,
 ) -> list[SensitivityRow]:
     """Evaluate unit economics across an assumption grid.
 

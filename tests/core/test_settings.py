@@ -1,6 +1,11 @@
 """Unit tests for `Settings` module."""
 
+from typing import TYPE_CHECKING
+
 import pytest
+
+if TYPE_CHECKING:
+    from app.core.settings import Settings
 
 
 class TestSettingsValidation:
@@ -17,6 +22,7 @@ class TestSettingsValidation:
             POSTGRESQL_PASSWORD="test",
             FIRST_SUPERUSER_PASSWORD="test",
             RABBITMQ_PASSWORD="test",
+            REDIS_PASSWORD="test",
             CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
             GOOGLE_CLIENT_SECRET="test-secret",
             SMTP_PASSWORD="test-pass",
@@ -41,8 +47,10 @@ class TestSettingsValidation:
             POSTGRESQL_PASSWORD="test",
             FIRST_SUPERUSER_PASSWORD="test",
             RABBITMQ_PASSWORD="test",
+            REDIS_PASSWORD="test",
             CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
             GOOGLE_CLIENT_SECRET="test-secret",
+            SMTP_HOST="smtp.example.com",
             SMTP_PASSWORD="test-pass",
             STORAGE_SECRET_KEY="test-key",
         )
@@ -50,14 +58,43 @@ class TestSettingsValidation:
         assert settings.PROJECT_NAME == "Test Project"
         assert settings.ENVIRONMENT == "staging"
 
+    def test_product_name_defaults_to_the_project_name(self) -> None:
+        """Without its own value, users see the project name."""
+        from app.core.settings import Settings
+
+        settings = Settings(
+            _env_file=None,
+            ENVIRONMENT="local",
+            SECRET_KEY="test-key",
+            PROJECT_NAME="Service",
+        )
+
+        assert settings.PRODUCT_NAME == "Service"
+
+    def test_product_name_stays_apart_from_the_project_name(self) -> None:
+        """A product name of its own leaves the service name alone."""
+        from app.core.settings import Settings
+
+        settings = Settings(
+            _env_file=None,
+            ENVIRONMENT="local",
+            SECRET_KEY="test-key",
+            PROJECT_NAME="Service",
+            PRODUCT_NAME="Product",
+        )
+
+        assert settings.PRODUCT_NAME == "Product"
+        assert settings.PROJECT_NAME == "Service"
+
     def test_settings_database_uri_builds_correctly(self) -> None:
         """Database URI should be built from components."""
         from app.core.settings import Settings
 
         settings = Settings(
             _env_file=None,
-            # Pinned: loopback origins are only valid in `local`, and the
-            # field default for `ENVIRONMENT` is `production`.
+            # Pinned: the default `FRONTEND_HOST` is a loopback origin,
+            # which is only valid in `local`, and the field default for
+            # `ENVIRONMENT` is `production`.
             ENVIRONMENT="local",
             POSTGRESQL_SERVER="localhost",
             POSTGRESQL_PORT=5432,
@@ -67,6 +104,7 @@ class TestSettingsValidation:
             SECRET_KEY="test-key",
             FIRST_SUPERUSER_PASSWORD="test",
             RABBITMQ_PASSWORD="test",
+            REDIS_PASSWORD="test",
             CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
         )
 
@@ -81,8 +119,9 @@ class TestSettingsValidation:
 
         settings = Settings(
             _env_file=None,
-            # Pinned: loopback origins are only valid in `local`, and the
-            # field default for `ENVIRONMENT` is `production`.
+            # Pinned: the default `FRONTEND_HOST` is a loopback origin,
+            # which is only valid in `local`, and the field default for
+            # `ENVIRONMENT` is `production`.
             ENVIRONMENT="local",
             REDIS_HOST="localhost",
             REDIS_PORT=6379,
@@ -112,6 +151,7 @@ class TestSettingsValidation:
             POSTGRESQL_PASSWORD="test",
             FIRST_SUPERUSER_PASSWORD="test",
             RABBITMQ_PASSWORD="test",
+            REDIS_PASSWORD="test",
             CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
         )
 
@@ -143,6 +183,7 @@ class TestPerformanceTuningDefaults:
             POSTGRESQL_PASSWORD="test",
             FIRST_SUPERUSER_PASSWORD="test",
             RABBITMQ_PASSWORD="test",
+            REDIS_PASSWORD="test",
             CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
             GOOGLE_CLIENT_SECRET="test-secret",
             SMTP_PASSWORD="test-pass",
@@ -162,6 +203,7 @@ class TestPerformanceTuningDefaults:
             POSTGRESQL_PASSWORD="test",
             FIRST_SUPERUSER_PASSWORD="test",
             RABBITMQ_PASSWORD="test",
+            REDIS_PASSWORD="test",
             CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
             GOOGLE_CLIENT_SECRET="test-secret",
             SMTP_PASSWORD="test-pass",
@@ -175,6 +217,8 @@ class TestPerformanceTuningDefaults:
         assert settings.CELERY_CLEANUP_AUDIT_LOGS_HOUR == 3
         assert settings.CELERY_CACHE_WARM_HOUR == 6
         assert settings.CELERY_PURGE_GRAVEYARD_HOUR == 4
+        assert settings.CELERY_PURGE_OUTBOX_HOUR == 5
+        assert settings.CELERY_CLEANUP_API_KEYS_HOUR == 2
 
     def test_database_pool_timeout_accepts_override(self) -> None:
         """DATABASE_POOL_TIMEOUT can be overridden via settings."""
@@ -187,6 +231,7 @@ class TestPerformanceTuningDefaults:
             POSTGRESQL_PASSWORD="test",
             FIRST_SUPERUSER_PASSWORD="test",
             RABBITMQ_PASSWORD="test",
+            REDIS_PASSWORD="test",
             CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
             GOOGLE_CLIENT_SECRET="test-secret",
             SMTP_PASSWORD="test-pass",
@@ -211,6 +256,38 @@ class TestSettingsValidationProduction:
                 SECRET_KEY="",
             )
 
+    def test_production_raises_on_empty_redis_password(self) -> None:
+        """An open Redis would let anyone on its network clear revocations."""
+        from app.core.settings import Settings
+
+        with pytest.raises(ValueError, match="REDIS_PASSWORD is not set"):
+            Settings(
+                _env_file=None,
+                ENVIRONMENT="production",
+                SECRET_KEY="a-real-secret-key-value-0123456789",
+                POSTGRESQL_PASSWORD="a-real-password",
+                FIRST_SUPERUSER_PASSWORD="a-real-password",
+                RABBITMQ_PASSWORD="a-real-password",
+                CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
+                REDIS_PASSWORD="",
+            )
+
+    def test_production_raises_on_empty_rabbitmq_password(self) -> None:
+        """A broker with no password would let anyone on its network enqueue tasks."""
+        from app.core.settings import Settings
+
+        with pytest.raises(ValueError, match="RABBITMQ_PASSWORD is not set"):
+            Settings(
+                _env_file=None,
+                ENVIRONMENT="production",
+                SECRET_KEY="a-real-secret-key-value-0123456789",
+                POSTGRESQL_PASSWORD="a-real-password",
+                FIRST_SUPERUSER_PASSWORD="a-real-password",
+                CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
+                REDIS_PASSWORD="a-real-password",
+                RABBITMQ_PASSWORD="",
+            )
+
     def test_staging_raises_on_empty_secret_key(self) -> None:
         """Settings should raise ValueError in staging when SECRET_KEY is empty."""
         from app.core.settings import Settings
@@ -232,6 +309,48 @@ class TestSettingsValidationProduction:
                 ENVIRONMENT="production",
                 SECRET_KEY="your-secret-key-here",
             )
+
+
+class TestAppAssociation:
+    """Tests for the native app settings and the passkey origins they add."""
+
+    @staticmethod
+    def _settings(**values: object) -> "Settings":
+        from app.core.settings import Settings
+
+        return Settings(
+            _env_file=None,
+            ENVIRONMENT="local",
+            FRONTEND_HOST="https://app.example.com",
+            WEBAUTHN_RP_ID="example.com",
+            SECRET_KEY="test-key",
+            POSTGRESQL_PASSWORD="test",
+            FIRST_SUPERUSER_PASSWORD="test",
+            RABBITMQ_PASSWORD="test",
+            REDIS_PASSWORD="test",
+            CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
+            **values,
+        )
+
+    def test_the_android_app_is_a_passkey_origin(self) -> None:
+        """Android presents its signing certificate's hash, not a URL."""
+        fingerprint = ":".join(f"{byte:02x}" for byte in range(32))
+
+        configured = self._settings(ANDROID_CERT_FINGERPRINTS=[fingerprint])
+
+        assert configured.ANDROID_CERT_FINGERPRINTS == [fingerprint.upper()]
+        assert configured.webauthn_origins == [
+            "https://app.example.com",
+            "https://example.com",
+            "android:apk-key-hash:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        ]
+
+    def test_a_fingerprint_that_is_not_sha256_is_refused(self) -> None:
+        """A SHA-1 fingerprint, what `keytool` also prints, is the usual slip."""
+        import pydantic
+
+        with pytest.raises(pydantic.ValidationError):
+            self._settings(ANDROID_CERT_FINGERPRINTS=[":".join(["AB"] * 20)])
 
 
 class TestParseCors:
@@ -322,6 +441,7 @@ class TestLoopbackCorsOrigins:
             ENVIRONMENT="production",
             FRONTEND_HOST="https://app.example.com",
             BACKEND_CORS_ORIGINS="https://admin.example.com",
+            SMTP_HOST="smtp.example.com",
             **self._SECRETS,
         )
 
@@ -334,3 +454,53 @@ class TestLoopbackCorsOrigins:
         settings = Settings(_env_file=None, ENVIRONMENT="local", **self._SECRETS)
 
         assert "http://localhost:5173" in settings.all_cors_origins
+
+
+class TestDevelopmentMailServer:
+    """A deployed environment must send email somewhere that delivers it."""
+
+    _DEPLOYED = {
+        "SECRET_KEY": "test-key",
+        "POSTGRESQL_PASSWORD": "test",
+        "FIRST_SUPERUSER_PASSWORD": "test",
+        "RABBITMQ_PASSWORD": "test",
+        "CRYPTO_KEY": "dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
+        "FRONTEND_HOST": "https://app.example.com",
+        "BACKEND_CORS_ORIGINS": [],
+    }
+
+    @pytest.mark.parametrize("host", ["localhost", "mailpit", "127.0.0.1", ""])
+    def test_production_rejects_a_local_mail_server(self, host: str) -> None:
+        """The default and the development catcher both swallow every email."""
+        from app.core.settings import Settings
+
+        with pytest.raises(ValueError, match="no email would reach anyone"):
+            Settings(
+                _env_file=None,
+                ENVIRONMENT="production",
+                SMTP_HOST=host,
+                **self._DEPLOYED,
+            )
+
+    def test_production_accepts_a_provider(self) -> None:
+        """A real mail server still starts."""
+        from app.core.settings import Settings
+
+        settings = Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            SMTP_HOST="smtp.example.com",
+            **self._DEPLOYED,
+        )
+
+        assert settings.SMTP_HOST == "smtp.example.com"
+
+    def test_local_keeps_mailpit(self) -> None:
+        """Development sends to the catcher on purpose."""
+        from app.core.settings import Settings
+
+        settings = Settings(
+            _env_file=None, ENVIRONMENT="local", SMTP_HOST="mailpit", **self._DEPLOYED
+        )
+
+        assert settings.SMTP_HOST == "mailpit"

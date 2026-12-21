@@ -8,9 +8,12 @@ and HTML emails with optional Jinja2 template rendering.
 from __future__ import annotations
 
 import asyncio
+import re
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from html import escape
+from html import unescape
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,8 +27,8 @@ if TYPE_CHECKING:
 _jinja2_env: jinja2.Environment | None = None
 
 
-def _mask_email(email_addr: str) -> str:
-    """Mask an email address for logging, keeping it non-identifying.
+def mask_email(email_addr: str) -> str:
+    """Mask an email address for logs and notices, keeping it non-identifying.
 
     Drops the local part entirely, a one-character prefix (e.g.
     "a***@example.com" for "a@example.com") still reproduces a short
@@ -59,7 +62,7 @@ def _sanitize_error(error: Exception, email_addr: str) -> str:
     """
     message = str(error)
     if email_addr:
-        message = message.replace(email_addr, _mask_email(email_addr))
+        message = message.replace(email_addr, mask_email(email_addr))
     return message
 
 
@@ -80,6 +83,35 @@ def _get_jinja2_env() -> jinja2.Environment:
 
 
 logger = get_logger("email")
+
+
+def _plain_text(html: str) -> str:
+    """Turn a rendered email into its plain text part.
+
+    Keeps a line per paragraph and heading, and the address of every link
+    next to its text, so the message still works in a client that shows
+    no HTML. The head and the hidden preheader are not part of it.
+
+    Args:
+        html: The rendered HTML body.
+
+    Returns:
+        The plain text body.
+    """
+    text = re.sub(r"(?is)<(head|style)\b.*?</\1>", "", html)
+    text = re.sub(r'(?is)<div class="preheader".*?</div>', "", text)
+
+    def link(match: re.Match[str]) -> str:
+        address = match.group(1)
+        label = re.sub(r"<[^>]+>", "", match.group(2)).strip()
+        return address if label in ("", address) else f"{label}: {address}"
+
+    text = re.sub(r'(?is)<a\b[^>]*href="([^"]*)"[^>]*>(.*?)</a>', link, text)
+    text = re.sub(r"(?i)<br\s*/?>|</(p|h[1-6]|tr|div)>", "\n", text)
+    text = unescape(re.sub(r"<[^>]+>", "", text))
+
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 async def send_email(
@@ -163,11 +195,7 @@ async def send_email_from_template(
     env = _get_jinja2_env()
     template = env.get_template(template_name)
     html_body = template.render(**context)
-
-    import re
-
-    plain_body = re.sub(r"<[^>]+>", "", html_body)
-    plain_body = re.sub(r"\s+", " ", plain_body).strip()
+    plain_body = _plain_text(html_body)
 
     await send_email(
         to_email=to_email,
@@ -211,7 +239,15 @@ async def send_batch_emails(
         try:
             personalized_subject = subject.format(**recipient)
             personalized_body = body.format(**recipient)
-            personalized_html = html.format(**recipient) if html else None
+            # Escaped for the HTML body only: a value is text, and a name
+            # carrying markup would otherwise become part of the message.
+            personalized_html = (
+                html.format(
+                    **{key: escape(str(value)) for key, value in recipient.items()}
+                )
+                if html
+                else None
+            )
 
             async with semaphore:
                 await send_email(
@@ -226,7 +262,7 @@ async def send_batch_emails(
         except Exception as e:
             logger.error(
                 "batch_email_failed",
-                recipient=_mask_email(str(email_addr)),
+                recipient=mask_email(str(email_addr)),
                 error=_sanitize_error(e, str(email_addr)),
             )
             return False

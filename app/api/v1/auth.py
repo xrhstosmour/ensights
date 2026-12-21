@@ -2,7 +2,7 @@
 
 This module provides authentication endpoints including
 login, registration, token refresh, email verification,
-password reset, and Google OAuth.
+password reset, Google OAuth and Sign in with Apple.
 """
 
 from __future__ import annotations
@@ -13,20 +13,28 @@ from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Query
+from fastapi import Request
 from fastapi import status
 from fastapi.security import OAuth2PasswordRequestForm
 from jwt import ExpiredSignatureError
 from jwt import InvalidTokenError
 
+from app.api.reauthentication import ProofDependency
+from app.api.reauthentication import require_reauthentication
 from app.core.logging import get_logger
+from app.core.rate_limit import RateLimitExceeded
 from app.core.rate_limit import check_auth_rate_limit
 from app.core.security import decode_token
 from app.core.security import verify_email_verification_token
 from app.core.ws_ticket import WS_TICKET_TTL_SECONDS
 from app.core.ws_ticket import create_ws_ticket
 from app.dependencies import AccessTokenDependency
+from app.dependencies import AuthTimeDependency
 from app.dependencies import CurrentUser
 from app.dependencies import SessionDependency
+from app.schemas.auth import AppleAuthUrlResponse
+from app.schemas.auth import AppleCallbackRequest
+from app.schemas.auth import AppleNativeLoginRequest
 from app.schemas.auth import GoogleAuthUrlResponse
 from app.schemas.auth import GoogleCallbackRequest
 from app.schemas.auth import LoginResponse
@@ -36,14 +44,18 @@ from app.schemas.auth import MagicLinkVerifyRequest
 from app.schemas.auth import PasswordChangeRequest
 from app.schemas.auth import PasswordResetConfirmRequest
 from app.schemas.auth import PasswordResetRequest
+from app.schemas.auth import RecoveryCodesRenewRequest
 from app.schemas.auth import RecoveryCodesResponse
 from app.schemas.auth import RefreshTokenRequest
 from app.schemas.auth import RegisterRequest
 from app.schemas.auth import TokenResponse
 from app.schemas.auth import TwoFactorConfirmRequest
 from app.schemas.auth import TwoFactorDisableRequest
+from app.schemas.auth import TwoFactorEnrollmentConfirmRequest
 from app.schemas.auth import TwoFactorEnrollResponse
+from app.schemas.auth import TwoFactorStatusResponse
 from app.schemas.auth import TwoFactorVerifyRequest
+from app.schemas.auth import TwoFactorVerifyResponse
 from app.schemas.auth import WebAuthnLoginBeginRequest
 from app.schemas.auth import WebAuthnLoginBeginResponse
 from app.schemas.auth import WebAuthnLoginCompleteRequest
@@ -56,8 +68,11 @@ from app.services.auth_service import AuthenticationError
 from app.services.auth_service import AuthService
 from app.services.auth_service import EmailAlreadyExistsError
 from app.services.auth_service import InvalidCredentialsError
+from app.services.auth_service import LoginThrottledError
+from app.services.auth_service import MinimumAgeNotConfirmedError
+from app.services.auth_service import OAuthProviderUnavailableError
 from app.services.auth_service import UserInactiveError
-from app.services.auth_service import UserNotFoundError
+from app.services.auth_service import UsernameAlreadyExistsError
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 logger = get_logger("api.auth")
@@ -92,6 +107,16 @@ async def register(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
         ) from e
+    except UsernameAlreadyExistsError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        ) from e
+    except MinimumAgeNotConfirmedError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(e),
+        ) from e
 
 
 @router.post(
@@ -105,6 +130,7 @@ async def register(
     dependencies=[Depends(check_auth_rate_limit)],
 )
 async def login(
+    request: Request,
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
     session: SessionDependency,
 ) -> LoginResponse:
@@ -112,7 +138,13 @@ async def login(
     service = AuthService(session)
 
     try:
-        user = await service.authenticate(form_data.username, form_data.password)
+        user = await service.authenticate(
+            form_data.username,
+            form_data.password,
+            client_host=request.client.host if request.client else None,
+        )
+    except LoginThrottledError as e:
+        raise RateLimitExceeded(e.retry_after) from e
     except InvalidCredentialsError as e:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -128,19 +160,51 @@ async def login(
     return await service.issue_login_response(user)
 
 
+@router.get(
+    "/2fa/status",
+    response_model=TwoFactorStatusResponse,
+    summary="2FA status",
+    description=(
+        "Whether 2FA is on, since when, and how many recovery codes are left, "
+        "for a security settings screen."
+    ),
+)
+async def two_factor_status(
+    current_user: CurrentUser,
+    session: SessionDependency,
+) -> TwoFactorStatusResponse:
+    """Report the current user's second factor and recovery codes."""
+    from app.services.two_factor_service import TwoFactorAuthService
+
+    if not current_user.is_2fa_enabled:
+        return TwoFactorStatusResponse(is_enabled=False)
+    service = TwoFactorAuthService(session)
+    return TwoFactorStatusResponse(
+        is_enabled=True,
+        enabled_at=current_user.totp_confirmed_at,
+        recovery_codes_remaining=await service.unused_recovery_code_count(
+            current_user.id
+        ),
+        recovery_codes_total=await service.recovery_code_count(current_user.id),
+    )
+
+
 @router.post(
     "/2fa/enroll",
     response_model=TwoFactorEnrollResponse,
     status_code=status.HTTP_200_OK,
     summary="Begin 2FA enrollment",
     description=(
-        "Generate a TOTP secret and QR code. "
+        "Generate a TOTP secret and QR code. Needs fresh proof, the account "
+        "password, or a sign in less than ten minutes old when it has none. "
         "Call POST /auth/2fa/confirm with a valid code to activate 2FA."
     ),
 )
 async def enroll_2fa(
     current_user: CurrentUser,
     session: SessionDependency,
+    auth_time: AuthTimeDependency,
+    proof: ProofDependency,
 ) -> TwoFactorEnrollResponse:
     """Begin TOTP 2FA enrollment for the current user.
 
@@ -150,9 +214,12 @@ async def enroll_2fa(
     from app.services.two_factor_service import TwoFactorAlreadyEnabledError
     from app.services.two_factor_service import TwoFactorAuthService
 
+    await require_reauthentication(
+        session, current_user, proof.password, proof.totp_code, auth_time
+    )
     service = TwoFactorAuthService(session)
     try:
-        _secret, qr_data_url, recovery_codes = await service.begin_enrollment(
+        secret, qr_data_url, recovery_codes = await service.begin_enrollment(
             current_user
         )
     except TwoFactorAlreadyEnabledError as e:
@@ -162,6 +229,7 @@ async def enroll_2fa(
         ) from e
     return TwoFactorEnrollResponse(
         qr_data_url=qr_data_url,
+        secret=secret,
         recovery_codes=recovery_codes,
     )
 
@@ -170,12 +238,17 @@ async def enroll_2fa(
     "/2fa/confirm",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Confirm 2FA enrollment",
-    description="Verify the first TOTP code to activate 2FA on the account.",
+    description=(
+        "Verify the first TOTP code to activate 2FA on the account. Needs "
+        "fresh proof as well, the account password, or a sign in less than "
+        "ten minutes old when it has none."
+    ),
 )
 async def confirm_2fa(
-    data: TwoFactorConfirmRequest,
+    data: TwoFactorEnrollmentConfirmRequest,
     current_user: CurrentUser,
     session: SessionDependency,
+    auth_time: AuthTimeDependency,
 ) -> None:
     """Confirm TOTP enrollment by verifying the first valid code."""
     from app.services.two_factor_service import InvalidTOTPError
@@ -184,6 +257,9 @@ async def confirm_2fa(
     from app.services.two_factor_service import TwoFactorError
     from app.services.two_factor_service import TwoFactorRateLimitError
 
+    await require_reauthentication(
+        session, current_user, data.password, None, auth_time
+    )
     service = TwoFactorAuthService(session)
     try:
         await service.confirm_enrollment(current_user, data.totp_code)
@@ -202,17 +278,18 @@ async def confirm_2fa(
 
 @router.post(
     "/2fa/verify",
-    response_model=TokenResponse,
+    response_model=TwoFactorVerifyResponse,
     summary="Complete 2FA login",
     description=(
         "Exchange a 2FA challenge token + TOTP code (or recovery code) "
-        "for full JWT tokens."
+        "for full JWT tokens. Signing in with a recovery code also says how "
+        "many unused codes are left."
     ),
 )
 async def verify_2fa(
     data: TwoFactorVerifyRequest,
     session: SessionDependency,
-) -> TokenResponse:
+) -> TwoFactorVerifyResponse:
     """Complete 2FA login by verifying the challenge + TOTP or recovery code."""
     from app.services.two_factor_service import InvalidTOTPError
     from app.services.two_factor_service import TwoFactorAuthService
@@ -221,7 +298,7 @@ async def verify_2fa(
 
     if not data.totp_code and not data.recovery_code:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Either totp_code or recovery_code is required.",
         )
 
@@ -248,7 +325,13 @@ async def verify_2fa(
             detail=str(e),
         ) from e
 
-    return auth_service.create_tokens(user)
+    tokens = auth_service.create_tokens(user)
+    remaining = (
+        None if data.totp_code else await service.unused_recovery_code_count(user.id)
+    )
+    return TwoFactorVerifyResponse(
+        **tokens.model_dump(), recovery_codes_remaining=remaining
+    )
 
 
 @router.delete(
@@ -333,6 +416,67 @@ async def regenerate_recovery_codes(
 
 
 @router.post(
+    "/2fa/recovery-codes/renew",
+    response_model=RecoveryCodesResponse,
+    summary="Start renewing recovery codes",
+    description=(
+        "Mint a new set of recovery codes with the account password. The old "
+        "set keeps working until POST /auth/2fa/recovery-codes/renew/confirm."
+    ),
+)
+async def renew_recovery_codes(
+    data: RecoveryCodesRenewRequest,
+    current_user: CurrentUser,
+    session: SessionDependency,
+) -> RecoveryCodesResponse:
+    """Mint new recovery codes, pending until the user confirms them."""
+    from app.services.two_factor_service import TwoFactorAuthService
+    from app.services.two_factor_service import TwoFactorError
+    from app.services.two_factor_service import TwoFactorRateLimitError
+
+    service = TwoFactorAuthService(session)
+    try:
+        new_codes = await service.begin_recovery_code_renewal(
+            current_user, data.password
+        )
+    except TwoFactorRateLimitError as e:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(e),
+            headers={"Retry-After": "300"},
+        ) from e
+    except TwoFactorError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        ) from e
+    return RecoveryCodesResponse(recovery_codes=new_codes)
+
+
+@router.post(
+    "/2fa/recovery-codes/renew/confirm",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Confirm renewed recovery codes",
+    description="Put the renewed recovery codes in force and retire the old set.",
+)
+async def confirm_renewed_recovery_codes(
+    current_user: CurrentUser,
+    session: SessionDependency,
+) -> None:
+    """Swap the pending recovery codes in once the user has saved them."""
+    from app.services.two_factor_service import TwoFactorAuthService
+    from app.services.two_factor_service import TwoFactorError
+
+    try:
+        await TwoFactorAuthService(session).confirm_recovery_code_renewal(current_user)
+    except TwoFactorError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        ) from e
+
+
+@router.post(
     "/refresh",
     response_model=TokenResponse,
     summary="Refresh token",
@@ -397,17 +541,32 @@ async def logout(
     "/change-password",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Change password",
-    description="Change the current user's password.",
+    description=(
+        "Change the current user's password. Needs `current_password`, and "
+        "`totp_code` as well when 2FA is on."
+    ),
 )
 async def change_password(
     data: PasswordChangeRequest,
     current_user: CurrentUser,
     session: SessionDependency,
+    auth_time: AuthTimeDependency,
 ) -> None:
     """Change the current user's password.
 
-    Requires the current password for verification.
+    A new password signs every session out, the owner's included, so with
+    2FA on, a session and the password alone must not be enough to set
+    it. The password is checked before the code, so a wrong one spends
+    no code.
     """
+    await require_reauthentication(
+        session,
+        current_user,
+        data.current_password,
+        data.totp_code,
+        auth_time,
+        with_password=True,
+    )
     service = AuthService(session)
 
     try:
@@ -455,7 +614,7 @@ async def create_websocket_ticket(current_user: CurrentUser) -> WSTicketResponse
     Pass the returned ticket as the `ticket` query parameter when opening
     a `/ws/*` connection. Expires in `WS_TICKET_TTL_SECONDS` if unused.
     """
-    ticket = await create_ws_ticket(str(current_user.id))
+    ticket = await create_ws_ticket(str(current_user.id), current_user.token_version)
     return WSTicketResponse(ticket=ticket, expires_in=WS_TICKET_TTL_SECONDS)
 
 
@@ -472,17 +631,17 @@ async def send_verification_email(
     """Send an email verification link to the authenticated user.
 
     Generates a single-use token and dispatches a Celery task to
-    deliver the verification email. Returns 400 if already verified.
+    deliver the verification email. With an email change waiting, the
+    link goes to the new address, so a verified account can still ask.
+    Returns 400 if already verified with nothing waiting.
     """
-    if current_user.is_verified:
+    if current_user.is_verified and current_user.pending_email is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Email address is already verified.",
         )
 
     service = AuthService(session)
-    # NOTE: Consider adding a per-user cooldown between verification email sends
-    # to prevent email flooding abuse.
     await service.send_verification_email(current_user)
 
 
@@ -510,18 +669,19 @@ async def verify_email(
             detail=INVALID_VERIFICATION_TOKEN,
         )
 
-    user_id = await verify_email_verification_token(token)
+    verified_token = await verify_email_verification_token(token)
 
-    if not user_id:
+    if not verified_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=INVALID_VERIFICATION_TOKEN,
         )
 
+    user_id, email_hash = verified_token
     service = AuthService(session)
     try:
-        await service.verify_user(user_id)
-    except UserNotFoundError as e:
+        await service.verify_user(user_id, email_hash)
+    except AuthenticationError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=INVALID_VERIFICATION_TOKEN,
@@ -552,7 +712,11 @@ async def forgot_password(
     "/reset-password",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Confirm password reset",
-    description="Reset password using the token from the reset email.",
+    description=(
+        "Reset password using the token from the reset email. Passkeys and "
+        "API keys are revoked, an enrolled second factor is kept and still "
+        "required at the next login."
+    ),
 )
 async def reset_password(
     data: PasswordResetConfirmRequest,
@@ -561,8 +725,9 @@ async def reset_password(
     """Reset a user's password using a valid reset token.
 
     Consumes the single-use token and updates the password. All
-    outstanding JWTs are invalidated by bumping `token_version`.
-    Returns 400 if the token is missing, expired, or already used.
+    outstanding JWTs are invalidated by bumping `token_version`, and the
+    account's passkeys and API keys are revoked. TOTP and recovery codes are
+    kept. Returns 400 if the token is missing, expired, or already used.
     """
     service = AuthService(session)
     try:
@@ -609,11 +774,18 @@ async def google_auth(
     "/webauthn/register/begin",
     response_model=WebAuthnRegisterBeginResponse,
     summary="Begin WebAuthn registration",
-    description="Generate WebAuthn registration options for passkey creation.",
+    description=(
+        "Generate WebAuthn registration options for passkey creation. Needs "
+        "fresh proof, the authenticator code when 2FA is on, else the "
+        "password, else a sign in less than ten minutes old. Completing the "
+        "registration needs the challenge issued here, so it takes none."
+    ),
 )
 async def webauthn_register_begin(
     current_user: CurrentUser,
     session: SessionDependency,
+    auth_time: AuthTimeDependency,
+    proof: ProofDependency,
 ) -> WebAuthnRegisterBeginResponse:
     """Begin WebAuthn passkey registration.
 
@@ -622,6 +794,9 @@ async def webauthn_register_begin(
     """
     from app.services.webauthn_service import WebAuthnService
 
+    await require_reauthentication(
+        session, current_user, proof.password, proof.totp_code, auth_time
+    )
     service = WebAuthnService(session)
     options = await service.begin_registration(current_user)
     return WebAuthnRegisterBeginResponse(options=options)
@@ -807,3 +982,93 @@ async def google_callback(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+def _apple_login_error(exc: AuthenticationError) -> HTTPException:
+    """Map an Apple sign-in failure to its HTTP status."""
+    if isinstance(exc, OAuthProviderUnavailableError):
+        status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    elif isinstance(exc, UserInactiveError):
+        status_code = status.HTTP_403_FORBIDDEN
+    else:
+        status_code = status.HTTP_400_BAD_REQUEST
+    return HTTPException(status_code=status_code, detail=str(exc))
+
+
+@router.post(
+    "/apple/native",
+    response_model=LoginResponse,
+    summary="Native Sign in with Apple",
+    description="Exchange an identity token from the iOS system sheet for tokens.",
+    dependencies=[Depends(check_auth_rate_limit)],
+)
+async def apple_native_login(
+    data: AppleNativeLoginRequest,
+    session: SessionDependency,
+) -> LoginResponse:
+    """Sign in with the identity token an app got from Apple.
+
+    Returns 400 if the token does not verify, 403 if the account is
+    inactive, and 503 if `APPLE_BUNDLE_ID` is unset or Apple's keys
+    cannot be fetched.
+    """
+    service = AuthService(session)
+    try:
+        return await service.apple_native_login(
+            data.identity_token,
+            data.nonce,
+            data.full_name,
+            authorization_code=data.authorization_code,
+        )
+    except AuthenticationError as exc:
+        raise _apple_login_error(exc) from exc
+
+
+@router.get(
+    "/apple",
+    response_model=AppleAuthUrlResponse,
+    summary="Initiate Sign in with Apple",
+    description="Get the Apple authorization URL to start the web flow.",
+    dependencies=[Depends(check_auth_rate_limit)],
+)
+async def apple_auth(
+    session: SessionDependency,
+    redirect_uri: Annotated[
+        str, Query(description="URI Apple should post the result to")
+    ],
+) -> AppleAuthUrlResponse:
+    """Get the Sign in with Apple authorization URL.
+
+    Returns 503 if the web flow is not configured.
+    """
+    service = AuthService(session)
+    try:
+        return AppleAuthUrlResponse(url=await service.get_apple_auth_url(redirect_uri))
+    except AuthenticationError as exc:
+        raise _apple_login_error(exc) from exc
+
+
+@router.post(
+    "/apple/callback",
+    response_model=LoginResponse,
+    summary="Sign in with Apple callback",
+    description="Exchange an Apple authorization code for tokens.",
+    dependencies=[Depends(check_auth_rate_limit)],
+)
+async def apple_callback(
+    data: AppleCallbackRequest,
+    session: SessionDependency,
+) -> LoginResponse:
+    """Complete the Apple web flow.
+
+    Returns 400 if the state, code or token is invalid, 403 if the
+    account is inactive, and 503 if the web flow is not configured or
+    Apple cannot be reached.
+    """
+    service = AuthService(session)
+    try:
+        return await service.apple_login(
+            data.code, data.state, data.redirect_uri, data.full_name
+        )
+    except AuthenticationError as exc:
+        raise _apple_login_error(exc) from exc

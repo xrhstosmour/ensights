@@ -21,9 +21,13 @@ from fastapi import status
 from jwt import ExpiredSignatureError
 from jwt import InvalidTokenError
 
-from app.core.security import DUMMY_PASSWORD_HASH
+from app.core.security import DUMMY_API_KEY_HASH
+from app.core.settings import settings
+from app.core.ws_ticket import WebSocketTicket
+from app.dependencies import SECOND_FACTOR_REQUIRED
 from app.dependencies import get_api_key_auth
 from app.dependencies import get_current_superuser
+from app.dependencies import get_current_superuser_ws
 from app.dependencies import get_current_user
 from app.dependencies import get_current_user_ws
 from app.dependencies import get_optional_current_user
@@ -519,6 +523,47 @@ class TestGetCurrentSuperuser:
         assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
         assert exc_info.value.detail == "Not enough permissions"
 
+    @pytest.mark.asyncio
+    async def test_superuser_without_2fa_refused_outside_local(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A password alone does not open superuser routes outside `local`."""
+        user = _make_user(role=UserRole.SUPERUSER)
+        monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_superuser(current_user=user)
+
+        assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+        assert "two-factor" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_superuser_with_2fa_passes_outside_local(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With 2FA on, the same superuser gets through outside `local`."""
+        user = _make_user(role=UserRole.SUPERUSER)
+        user.is_2fa_enabled = True
+        monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+
+        result = await get_current_superuser(current_user=user)
+
+        assert result is user
+
+    @pytest.mark.asyncio
+    async def test_superuser_without_2fa_refused_on_websocket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The WebSocket gate holds the same line as the HTTP one."""
+        user = _make_user(role=UserRole.SUPERUSER)
+        websocket = AsyncMock()
+        monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+
+        with pytest.raises(WebSocketException) as exc_info:
+            await get_current_superuser_ws(websocket, user)
+
+        assert exc_info.value.reason == SECOND_FACTOR_REQUIRED
+
 
 # get_api_key_auth
 
@@ -573,7 +618,7 @@ class TestGetApiKeyAuth:
                 return_value=None,
             ),
             patch(
-                "app.services.api_key_service.verify_password", return_value=False
+                "app.services.api_key_service.verify_api_key", return_value=False
             ) as mock_verify,
         ):
             result = await get_api_key_auth(
@@ -582,7 +627,7 @@ class TestGetApiKeyAuth:
             )
 
         assert result is None
-        mock_verify.assert_called_once_with("some_secret", DUMMY_PASSWORD_HASH)
+        mock_verify.assert_called_once_with("some_secret", DUMMY_API_KEY_HASH)
 
     @pytest.mark.asyncio
     async def test_valid_key_stamps_last_used_at(self) -> None:
@@ -826,24 +871,24 @@ class TestOffboardedTenantIsRejected:
 
     @pytest.mark.asyncio
     async def test_websocket_ticket_is_rejected(self) -> None:
-        """A WebSocket handshake must be closed, not accepted."""
+        """A WebSocket handshake is accepted only to be closed with 1008."""
+        websocket = AsyncMock()
         tenant = _make_tenant(is_active=False)
         user = _make_user(tenant_id=tenant.id)
         user.tenant = tenant
-        session = AsyncMock()
 
         with (
             patch(
                 "app.dependencies.consume_ws_ticket",
                 new_callable=AsyncMock,
-                return_value=str(user.id),
+                return_value=WebSocketTicket(str(user.id), user.token_version),
             ),
             patch.object(
                 UserRepository, "get", new_callable=AsyncMock, return_value=user
             ),
         ):
             with pytest.raises(WebSocketException) as exc_info:
-                await get_current_user_ws(session=session, ticket="valid_ticket")
+                await get_current_user_ws(websocket, ticket="valid_ticket")
 
         assert exc_info.value.code == status.WS_1008_POLICY_VIOLATION
 

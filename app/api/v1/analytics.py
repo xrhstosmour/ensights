@@ -6,7 +6,6 @@ Read-only endpoints answering the seven questions in
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter
@@ -15,6 +14,7 @@ from fastapi import Query
 from fastapi import status
 
 from app.core.logging import get_logger
+from app.core.moments import Moment
 from app.dependencies import CurrentUser
 from app.dependencies import SessionDependency
 from app.schemas.analytics import CharacteristicRow
@@ -33,10 +33,10 @@ logger = get_logger("api.analytics")
 
 LimitQuery = Annotated[int, Query(ge=1, le=200, description="Maximum rows to return.")]
 StartQuery = Annotated[
-    datetime | None, Query(description="Inclusive start of the reporting window.")
+    Moment | None, Query(description="Inclusive start of the reporting window.")
 ]
 EndQuery = Annotated[
-    datetime | None, Query(description="Exclusive end of the reporting window.")
+    Moment | None, Query(description="Exclusive end of the reporting window.")
 ]
 
 

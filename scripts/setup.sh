@@ -18,37 +18,23 @@ info "Setting up project in ${PROJECT_DIR}"
 # Prerequisites check.
 command -v python3 >/dev/null 2>&1 || error "python3 is required! Install from https://www.python.org/downloads/"
 
-# Install uv if missing.
+# Install uv if missing, from a pinned release rather than whatever the
+# unversioned installer serves on the day.
+UV_VERSION="0.11.2"
 if ! command -v uv >/dev/null 2>&1; then
-    info "Installing uv..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
+    info "Installing uv ${UV_VERSION}..."
+    curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# Install Docker if missing.
+# Docker is not installed from here. The only route that needed no package
+# manager piped an unpinned script into a root shell during `copier copy`,
+# and servers get it from `deploy/cloud-init.yaml` instead.
 if ! command -v docker >/dev/null 2>&1; then
-    info "Docker not found. Attempting install..."
-    case "$OSTYPE" in
-        darwin*)
-            if command -v brew >/dev/null 2>&1; then
-                brew install --cask docker
-            fi
-            ;;
-        linux*)
-            curl -fsSL https://get.docker.com | sh 2>/dev/null || true
-            ;;
-        msys*)
-            if command -v winget >/dev/null 2>&1; then
-                winget install Docker.DockerDesktop
-            fi
-            ;;
-    esac
-    if ! command -v docker >/dev/null 2>&1; then
-        if [ "${YAP_SYNC:-0}" = "1" ]; then
-            warn "Docker not found; continuing in sync mode."
-        else
-            error "Docker is required!"
-        fi
+    if [ "${YAP_SYNC:-0}" = "1" ]; then
+        warn "Docker not found; continuing in sync mode."
+    else
+        error "Docker is required! Install it from https://docs.docker.com/get-started/get-docker/ and run ./scripts/setup.sh again."
     fi
 fi
 
@@ -80,23 +66,20 @@ GLITCHTIP_SECRET_KEY="${GLITCHTIP_SECRET_KEY:-$(python3 -c "import secrets; prin
 REDIS_COMMANDER_PASSWORD="${REDIS_COMMANDER_PASSWORD:-$(python3 -c "import secrets; print(secrets.token_urlsafe(12))")}"
 METABASE_READ_ONLY_PASSWORD="${METABASE_READ_ONLY_PASSWORD:-$(python3 -c "import secrets; print(secrets.token_urlsafe(16))")}"
 STORAGE_SECRET_KEY="${STORAGE_SECRET_KEY:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}"
-# MINIO_ROOT_USER is a real admin credential, not a display name, the
-# well-known "minioadmin" default halves what an attacker has to guess
-# once the password is randomized. Generated and backfilled the same way
-# as MINIO_ROOT_PASSWORD, not left fixed.
+# The access key is a real credential rather than a display name, so it
+# is generated rather than left at a well-known default: that would
+# halve what an attacker has to guess once the secret is randomized.
 #
-# Upgrade hazard on an EXISTING deployment: MinIO treats the root user as
-# env-driven, so rotating this on a project whose MinIO volume already
-# holds data can orphan any service account or policy created under the
-# old "minioadmin" root. Confirm the app's storage client credential
-# (STORAGE_ACCESS_KEY/STORAGE_SECRET_KEY) still authenticates before
-# rolling this out to a running deployment, not just a fresh one.
-MINIO_ROOT_USER="${MINIO_ROOT_USER:-$(python3 -c "import secrets; print(secrets.token_urlsafe(12))")}"
-MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD:-$(python3 -c "import secrets; print(secrets.token_urlsafe(16))")}"
+# Upgrade hazard on an EXISTING deployment: the storage server reads
+# these from the environment, so rotating them against a volume that
+# already holds data leaves the objects in place but changes who can
+# reach them. Confirm the application still authenticates before rolling
+# this out to a running deployment, not just a fresh one.
+STORAGE_ACCESS_KEY="${STORAGE_ACCESS_KEY:-$(python3 -c "import secrets; print(secrets.token_urlsafe(12))")}"
 # .env.example always carries the project's real POSTGRESQL_USER (== project_slug,
 # baked in by Copier at render time), even before .env exists on a fresh clone.
 CURRENT_POSTGRESQL_USER="$(sed -n 's/^POSTGRESQL_USER=//p' .env.example 2>/dev/null | head -1 | tr -d '"')"
-MINIO_DEFAULT_BUCKET="${MINIO_DEFAULT_BUCKET:-${CURRENT_POSTGRESQL_USER:-app}-files}"
+STORAGE_DEFAULT_BUCKET="${STORAGE_DEFAULT_BUCKET:-${CURRENT_POSTGRESQL_USER:-app}-files}"
 GOOGLE_CLIENT_SECRET="${GOOGLE_CLIENT_SECRET:-$(python3 -c "import secrets; print(secrets.token_urlsafe(24))")}"
 SMTP_PASSWORD="${SMTP_PASSWORD:-$(python3 -c "import secrets; print(secrets.token_urlsafe(16))")}"
 # Mailpit's web UI captures every outgoing email, including password-reset and
@@ -137,9 +120,28 @@ chmod 600 .env
 # the Postgres and Redis passwords in full connection URLs.
 "${SED_INPLACE[@]}" "s/METABASE_DATABASE_PASSWORD=.*/METABASE_DATABASE_PASSWORD=your-postgresql-password/" .env.example
 "${SED_INPLACE[@]}" "s|^DATABASE_URL=.*|DATABASE_URL=postgres://your-user:your-postgresql-password@postgresql:5432/glitchtip|" .env.example
-"${SED_INPLACE[@]}" "s|^REDIS_URL=.*|REDIS_URL=redis://:your-redis-password@redis:6379/0|" .env.example
-"${SED_INPLACE[@]}" "s/MINIO_ROOT_PASSWORD=.*/MINIO_ROOT_PASSWORD=minioadmin/" .env.example
+"${SED_INPLACE[@]}" "s|^VALKEY_URL=.*|VALKEY_URL=redis://:your-redis-password@redis:6379/0|" .env.example
 "${SED_INPLACE[@]}" "s/SENTRY_DSN=.*/SENTRY_DSN=https:\/\/public:secret@sentry.com\/1/" .env.example
+
+# Append every setting `.env.example` has and `.env` lacks, as the example
+# has it. A project's `.env` is made once, so a setting the template adds
+# later, one a compose file requires, would otherwise stop `docker compose`
+# on a machine that set up before it existed. Values already in `.env` are
+# never touched, and a secret arrives as its placeholder, which the backfill
+# below replaces.
+add_missing_settings() {
+    local example="$1" target="$2" line key
+    if [ -s "$target" ] && [ -n "$(tail -c 1 "$target")" ]; then
+        printf '\n' >>"$target"
+    fi
+    while IFS= read -r line; do
+        key="${line%%=*}"
+        if ! grep -q "^${key}=" "$target"; then
+            printf '%s\n' "$line" >>"$target"
+            info "Added $key to .env."
+        fi
+    done < <(grep -E '^[A-Z_][A-Z0-9_]*=' "$example")
+}
 
 # Write KEY=VALUE into an environment file, treating VALUE as literal text.
 #
@@ -209,6 +211,8 @@ with open(path, "w") as handle:
 PY
 }
 
+add_missing_settings .env.example .env
+
 # Replace KEY's value only when it is empty, a placeholder ("your-..."), or
 # matches the optional extra placeholder (e.g. a well-known service default).
 # A key a template sync introduced after this .env was first generated has no
@@ -248,9 +252,8 @@ backfill_secret GLITCHTIP_SECRET_KEY "${GLITCHTIP_SECRET_KEY}"
 backfill_secret REDIS_COMMANDER_PASSWORD "${REDIS_COMMANDER_PASSWORD}"
 backfill_secret METABASE_READ_ONLY_PASSWORD "${METABASE_READ_ONLY_PASSWORD}"
 backfill_secret STORAGE_SECRET_KEY "${STORAGE_SECRET_KEY}"
-backfill_secret MINIO_ROOT_USER "${MINIO_ROOT_USER}" "minioadmin"
-backfill_secret MINIO_ROOT_PASSWORD "${MINIO_ROOT_PASSWORD}" "minioadmin"
-backfill_secret MINIO_DEFAULT_BUCKET "${MINIO_DEFAULT_BUCKET}"
+backfill_secret STORAGE_ACCESS_KEY "${STORAGE_ACCESS_KEY}"
+backfill_secret STORAGE_DEFAULT_BUCKET "${STORAGE_DEFAULT_BUCKET}"
 backfill_secret GOOGLE_CLIENT_SECRET "${GOOGLE_CLIENT_SECRET}"
 backfill_secret SMTP_PASSWORD "${SMTP_PASSWORD}"
 backfill_secret MAILPIT_UI_AUTH "${MAILPIT_UI_AUTH}"
@@ -261,16 +264,19 @@ CURRENT_POSTGRESQL_PASSWORD="$(sed -n "s/^POSTGRESQL_PASSWORD=//p" .env | head -
 set_url_password DATABASE_URL "${CURRENT_POSTGRESQL_PASSWORD}" .env
 set_environment_value METABASE_DATABASE_PASSWORD "${CURRENT_POSTGRESQL_PASSWORD}" .env
 CURRENT_REDIS_PASSWORD="$(sed -n "s/^REDIS_PASSWORD=//p" .env | head -1)"
-set_url_password REDIS_URL "${CURRENT_REDIS_PASSWORD}" .env
+set_url_password VALKEY_URL "${CURRENT_REDIS_PASSWORD}" .env
 
 # Generate self-signed TLS certificates for RabbitMQ and Traefik if they are
 # missing. assemble.py creates them during synchronize.sh, but a fresh clone
 # that runs setup.sh without a prior sync has empty certificate directories,
 # which crashes RabbitMQ with failed_to_prepare_configuration.
 rabbitmq_cert="$PROJECT_DIR/containers/distribute/brokers/rabbitmq/certificates/ca_certificate.pem"
+if [ -d "$rabbitmq_cert" ]; then
+    error "$rabbitmq_cert is a directory, a compose run created it before the certificate existed. Remove it and run setup.sh again."
+fi
 if [ ! -f "$rabbitmq_cert" ] && [ -f "$PROJECT_DIR/scripts/assemble.py" ]; then
     info "Generating TLS certificates..."
-    python3 "$PROJECT_DIR/scripts/assemble.py" >/dev/null 2>&1 || \
+    python3 "$PROJECT_DIR/scripts/assemble.py" --certificates-only || \
         warn "Certificate generation failed; RabbitMQ TLS may not start"
 fi
 
@@ -287,7 +293,7 @@ if command -v uv >/dev/null 2>&1; then
     info "Installing dependencies..."
     unset VIRTUAL_ENV
     uv sync
-    uv sync --extra dev 2>/dev/null || true
+    uv sync --extra dev || warn "Could not install the dev dependencies, pytest, ruff and mypy will be missing"
 else
     warn "uv not available. Install it first, then run: uv sync"
 fi
@@ -302,10 +308,11 @@ if [ -f .pre-commit-config.yaml ] && command -v uv >/dev/null 2>&1; then
     fi
 fi
 
-# In synchronize mode, only a valid .env is needed.
-# Skip services, migrations, and seeding so template updates never require Docker or Database.
+# In synchronize mode, stop after the steps above (`.env`, certificates,
+# dependencies, hooks). Skip services, migrations, and seeding so template
+# updates never require Docker or Database.
 if [ "${YAP_SYNC:-0}" = "1" ]; then
-    info "Ensuring '.env', skipping services, migrations, and seeding..."
+    info "Skipping services, migrations, and seeding..."
     exit 0
 fi
 

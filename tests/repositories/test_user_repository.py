@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import literal
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.encryption import crypto
 from app.core.tenant import system_context
 from app.core.tenant import tenant_context
 from app.models.tenant import Tenant
@@ -95,6 +96,79 @@ class TestUserRepository:
 
         assert found is not None
         assert found.email == "bob@example.com"
+
+    @pytest.mark.anyio
+    async def test_get_by_email_ignores_letter_case(
+        self, session: AsyncSession
+    ) -> None:
+        """One mailbox is one account, whatever case the address is typed in."""
+        repo = UserRepository(session)
+        created = await repo.create_user(email="Cara@example.com", password_hash="h")
+
+        found = await repo.get_by_email("cara@EXAMPLE.com")
+
+        assert found is not None
+        assert found.id == created.id
+
+    @pytest.mark.anyio
+    async def test_get_by_email_takes_the_older_of_two_spellings(
+        self, session: AsyncSession
+    ) -> None:
+        """Two rows from before the case-insensitive hash are not a 500."""
+        repo = UserRepository(session)
+        older = await repo.create_user(email="dana@example.com", password_hash="h")
+        newer = await repo.create_user(email="other@example.com", password_hash="h")
+        newer.email = "Dana@example.com"
+        newer.email_hash = crypto.hash_for_search("Dana@example.com")
+        await session.flush()
+
+        found = await repo.get_by_email("Dana@example.com")
+
+        assert found is not None
+        assert found.id == older.id
+
+    @pytest.mark.anyio
+    async def test_get_by_username_folds_accents_and_case(
+        self, session: AsyncSession
+    ) -> None:
+        """get_by_username() should resolve any spelling of the handle.
+
+        The lookup is what keeps a handle from being claimed twice, so it
+        has to match the way a person would read it, not byte for byte.
+
+        Args:
+            session: Async database session fixture.
+
+        Returns:
+            None.
+        """
+        repo = UserRepository(session)
+        await repo.create_user(
+            email="handle@example.com",
+            password_hash="hash",
+            username="Thanásis",
+        )
+
+        found = await repo.get_by_username("thanasis")
+
+        assert found is not None
+        assert found.username == "Thanásis"
+
+    @pytest.mark.anyio
+    async def test_get_by_username_returns_none_for_unknown(
+        self, session: AsyncSession
+    ) -> None:
+        """get_by_username() should return None for a free handle.
+
+        Args:
+            session: Async database session fixture.
+
+        Returns:
+            None.
+        """
+        repo = UserRepository(session)
+
+        assert await repo.get_by_username("nobody") is None
 
     @pytest.mark.anyio
     async def test_get_by_email_returns_none_for_unknown(
@@ -466,3 +540,14 @@ class TestSearchNarrowsByFilters:
 
             assert total == 1, [user.full_name for user in users]
             assert [user.full_name for user in users] == ["Inactive Smith"]
+
+            # Search builds its conditions the same way `list` does, so a
+            # set and a negation mean here what they mean there. They did
+            # not once: search compared with `==` and silently matched
+            # nothing when handed a set.
+            excluded, excluded_total = await repo.search(
+                "Smith", filters={"id__not": [inactive.id]}
+            )
+
+            assert excluded_total == 1
+            assert [user.full_name for user in excluded] == ["Active Smith"]

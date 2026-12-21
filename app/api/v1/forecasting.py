@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter
@@ -11,6 +10,7 @@ from fastapi import Query
 from fastapi import status
 
 from app.core.logging import get_logger
+from app.core.moments import Moment
 from app.dependencies import CurrentUser
 from app.dependencies import SessionDependency
 from app.schemas.forecasting import ForecastResponse
@@ -43,8 +43,8 @@ async def forecast_revenue(
         str, Query(pattern="^(naive|exponential_smoothing)$")
     ] = "exponential_smoothing",
     seasonal: Annotated[bool, Query()] = True,
-    start: Annotated[datetime | None, Query()] = None,
-    end: Annotated[datetime | None, Query()] = None,
+    start: Annotated[Moment | None, Query()] = None,
+    end: Annotated[Moment | None, Query()] = None,
 ) -> ForecastResponse:
     """Forecast revenue over the requested horizon.
 

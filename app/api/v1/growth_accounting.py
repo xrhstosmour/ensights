@@ -6,7 +6,6 @@ here is measured from the transaction record, with no assumed costs.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter
@@ -15,6 +14,7 @@ from fastapi import Query
 from fastapi import status
 
 from app.core.logging import get_logger
+from app.core.moments import Moment
 from app.dependencies import CurrentUser
 from app.dependencies import SessionDependency
 from app.schemas.growth_accounting import GrowthAccountingResponse
@@ -43,8 +43,8 @@ async def growth_accounting(
     granularity: Annotated[
         str, Query(pattern="^(day|week|month|quarter|year)$")
     ] = "month",
-    start: Annotated[datetime | None, Query()] = None,
-    end: Annotated[datetime | None, Query()] = None,
+    start: Annotated[Moment | None, Query()] = None,
+    end: Annotated[Moment | None, Query()] = None,
 ) -> GrowthAccountingResponse:
     """Decompose revenue change and measure concentration.
 

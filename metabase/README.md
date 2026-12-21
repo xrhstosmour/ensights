@@ -159,7 +159,7 @@ figure for the manuscript is needed.
 
 ## Keeping cards honest
 
-`./scripts/verify.sh` runs every file in `queries/` as `metabase_readonly`
+`./scripts/verify_demo.sh` runs every file in `queries/` as `metabase_readonly`
 against the live database and fails if one errors or comes back empty, and it
 calls each mirrored endpoint in the same pass. Run it after changing a card
 rather than trusting that the card still agrees.

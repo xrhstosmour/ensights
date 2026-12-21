@@ -37,7 +37,7 @@ one:
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `order_number` | string | yes | Transaction identifier in your system. Lines sharing one belong to one transaction. |
-| `ordered_at` | timestamp | yes | When the transaction took place. ISO 8601 over the API. |
+| `ordered_at` | timestamp | yes | When the transaction took place. ISO 8601 over the API. Read as UTC when it has no offset. |
 | `stock_code` | string | yes | Product identifier in your system. Stable across time, this is what products are grouped by. |
 | `quantity` | integer | yes | Units on the line. **Negative** when the line reverses a sale. |
 | `unit_price` | decimal | yes | Price per unit **as actually charged on this line**, not the product's current price. |
