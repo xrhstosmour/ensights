@@ -1,20 +1,33 @@
 """Integration tests for `Users` API endpoints."""
 
+import sys
+import time
+from datetime import UTC
+from datetime import datetime
 from typing import cast
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from uuid import UUID
 from uuid import uuid7
 
+import pyotp
 import pytest
 from httpx import ASGITransport
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.encryption import encrypt
 from app.core.security import create_access_token
 from app.core.security import generate_password_hash
+from app.core.security import generate_totp_secret
+from app.core.security import generate_unusable_password_hash
+from app.core.security import verify_password
 from app.core.tenant import system_context
 from app.main import app
 from app.models.user import UserRole
 from app.schemas.auth import RegisterRequest
 from app.services.auth_service import AuthService
+from app.services.two_factor_service import TwoFactorAuthService
 
 
 def _auth_service(session: AsyncSession) -> AuthService:
@@ -30,11 +43,48 @@ async def _create_superuser(auth_service: AuthService) -> None:
     )
 
 
+async def _turn_on_2fa(auth_service: AuthService, user_id: UUID) -> str:
+    """Switch 2FA on for a registered account and return its TOTP secret."""
+    secret = generate_totp_secret()
+    with system_context():
+        await auth_service.user_repository.update(
+            user_id,
+            {
+                "is_2fa_enabled": True,
+                "totp_secret_encrypted": encrypt(secret),
+                "totp_confirmed_at": datetime.now(UTC),
+            },
+        )
+    return secret
+
+
+async def _password_matches(
+    auth_service: AuthService, user_id: UUID, password: str
+) -> bool:
+    """Read the stored hash back and check it against `password`."""
+    with system_context():
+        stored = await auth_service.user_repository.get(user_id)
+    return stored is not None and verify_password(password, stored.hashed_password)
+
+
 @pytest.fixture(name="client")
 def client_fixture() -> AsyncClient:
     """Create a test client."""
     transport = ASGITransport(app=app)
     return AsyncClient(transport=transport, base_url="http://test")
+
+
+@pytest.fixture(name="verification_mail")
+def verification_mail_fixture(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Stand in for the mail an email change sends, which needs Redis and Celery.
+
+    The link is returned for assertions, the notice to the current address
+    goes to a stand-in mail queue.
+    """
+    mail = AsyncMock()
+    monkeypatch.setattr(AuthService, "send_verification_email", mail)
+    monkeypatch.setitem(sys.modules, "app.tasks.email", MagicMock())
+    return mail
 
 
 class TestUsersList:
@@ -98,6 +148,23 @@ class TestUsersList:
         response = await client.get(
             "/api/v1/users",
             params={"role": "admin"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.usefixtures("override_get_async_session")
+    async def test_unknown_parameter_is_rejected(
+        self, client: AsyncClient, session: AsyncSession
+    ) -> None:
+        """A misspelt filter is a bad request, not the whole list."""
+        auth_service = _auth_service(session)
+        superuser = await _create_superuser(auth_service)
+        token = create_access_token(subject=superuser.id)
+
+        response = await client.get(
+            "/api/v1/users",
+            params={"rol": UserRole.SUPERUSER.value},
             headers={"Authorization": f"Bearer {token}"},
         )
 
@@ -293,6 +360,32 @@ class TestUsersUpdate:
         assert "already in use" in response.json()["detail"]
 
 
+class TestUsersGetMe:
+    """Tests for GET /api/v1/users/me."""
+
+    @pytest.mark.usefixtures("override_get_async_session")
+    async def test_get_me_reports_the_second_factor_state(
+        self, client: AsyncClient, session: AsyncSession
+    ) -> None:
+        """A settings screen has no other way to know which state to draw."""
+        auth_service = _auth_service(session)
+        current_user = await auth_service.register(
+            RegisterRequest(
+                email="second-factor-state@ensights.com",
+                password="password123",
+            )
+        )
+        token = create_access_token(subject=current_user.id)
+
+        response = await client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["is_2fa_enabled"] is False
+
+
 class TestUsersUpdateMe:
     """Tests for PATCH /api/v1/users/me.
 
@@ -301,7 +394,7 @@ class TestUsersUpdateMe:
     route previously had no exception handling at all around this call.
     """
 
-    @pytest.mark.usefixtures("override_get_async_session")
+    @pytest.mark.usefixtures("override_get_async_session", "no_totp_attempt_counter")
     async def test_update_me_duplicate_email_returns_400(
         self, client: AsyncClient, session: AsyncSession
     ) -> None:
@@ -328,6 +421,256 @@ class TestUsersUpdateMe:
 
         assert response.status_code == 400
         assert "already in use" in response.json()["detail"]
+
+    @pytest.mark.usefixtures("override_get_async_session", "no_totp_attempt_counter")
+    @pytest.mark.parametrize("password", [None, "not-the-password"])
+    async def test_update_me_email_change_without_the_password_is_refused(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        verification_mail: AsyncMock,
+        password: str | None,
+    ) -> None:
+        """A session alone, or with a wrong password, must not move the email."""
+        auth_service = _auth_service(session)
+        current_user = await auth_service.register(
+            RegisterRequest(email="nopw-me@ensights.com", password="password123")
+        )
+        token = create_access_token(subject=current_user.id)
+        body = {"email": "nopw-me-new@ensights.com"}
+        if password is not None:
+            body["current_password"] = password
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json=body,
+        )
+
+        assert response.status_code == 401
+        assert response.json()["detail"]["code"] == "REAUTH_REQUIRED"
+        verification_mail.assert_not_awaited()
+
+    @pytest.mark.usefixtures("override_get_async_session", "no_totp_attempt_counter")
+    @pytest.mark.parametrize("code", [None, "000000"])
+    async def test_update_me_email_change_needs_the_authenticator_code_with_2fa_on(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        verification_mail: AsyncMock,
+        code: str | None,
+    ) -> None:
+        """With 2FA on, the password needs the right code to move the email."""
+        auth_service = _auth_service(session)
+        current_user = await auth_service.register(
+            RegisterRequest(email="2fa-me@ensights.com", password="password123")
+        )
+        await _turn_on_2fa(auth_service, current_user.id)
+        token = create_access_token(subject=current_user.id)
+        body = {
+            "email": "2fa-me-new@ensights.com",
+            "current_password": "password123",
+        }
+        if code is not None:
+            body["totp_code"] = code
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json=body,
+        )
+
+        assert response.status_code == 401
+        assert response.json()["detail"]["code"] == "REAUTH_REQUIRED"
+        verification_mail.assert_not_awaited()
+
+    @pytest.mark.usefixtures("override_get_async_session", "no_totp_attempt_counter")
+    async def test_update_me_email_change_with_the_authenticator_code_goes_through(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        verification_mail: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With 2FA on, the password and a fresh code let the change through."""
+        # The replay guard keeps used codes in Redis.
+        monkeypatch.setattr(TwoFactorAuthService, "_prevent_replay", AsyncMock())
+        auth_service = _auth_service(session)
+        current_user = await auth_service.register(
+            RegisterRequest(email="2fa-ok@ensights.com", password="password123")
+        )
+        secret = await _turn_on_2fa(auth_service, current_user.id)
+        token = create_access_token(subject=current_user.id)
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "email": "2fa-ok-new@ensights.com",
+                "current_password": "password123",
+                "totp_code": pyotp.TOTP(secret).now(),
+            },
+        )
+
+        assert response.status_code == 200
+        verification_mail.assert_awaited_once()
+
+    @pytest.mark.usefixtures("override_get_async_session", "no_totp_attempt_counter")
+    async def test_update_me_a_wrong_password_spends_no_authenticator_code(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        verification_mail: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With 2FA on, the password is checked first, so the code stays unused."""
+        code_check = AsyncMock()
+        monkeypatch.setattr(TwoFactorAuthService, "verify_proof_code", code_check)
+        auth_service = _auth_service(session)
+        current_user = await auth_service.register(
+            RegisterRequest(email="2fa-wrong@ensights.com", password="password123")
+        )
+        secret = await _turn_on_2fa(auth_service, current_user.id)
+        token = create_access_token(subject=current_user.id)
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "email": "2fa-wrong-new@ensights.com",
+                "current_password": "not-the-password",
+                "totp_code": pyotp.TOTP(secret).now(),
+            },
+        )
+
+        assert response.status_code == 401
+        assert response.json()["detail"]["code"] == "REAUTH_REQUIRED"
+        code_check.assert_not_awaited()
+        verification_mail.assert_not_awaited()
+
+    @pytest.mark.usefixtures("override_get_async_session", "no_totp_attempt_counter")
+    @pytest.mark.parametrize("code", [None, "000000"])
+    async def test_update_me_password_change_needs_the_authenticator_code_with_2fa_on(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        code: str | None,
+    ) -> None:
+        """With 2FA on, the password alone does not set a new one."""
+        auth_service = _auth_service(session)
+        current_user = await auth_service.register(
+            RegisterRequest(email="2fa-pw@ensights.com", password="password123")
+        )
+        await _turn_on_2fa(auth_service, current_user.id)
+        token = create_access_token(subject=current_user.id)
+        body = {"current_password": "password123", "new_password": "newpassword123"}
+        if code is not None:
+            body["totp_code"] = code
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json=body,
+        )
+
+        assert response.status_code == 401
+        assert response.json()["detail"]["code"] == "REAUTH_REQUIRED"
+        assert await _password_matches(auth_service, current_user.id, "password123")
+
+    @pytest.mark.usefixtures("override_get_async_session", "no_totp_attempt_counter")
+    async def test_update_me_password_change_with_the_authenticator_code_goes_through(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With 2FA on, the password and a fresh code set the new one."""
+        # The replay guard keeps used codes in Redis.
+        monkeypatch.setattr(TwoFactorAuthService, "_prevent_replay", AsyncMock())
+        auth_service = _auth_service(session)
+        current_user = await auth_service.register(
+            RegisterRequest(email="2fa-pw-ok@ensights.com", password="password123")
+        )
+        secret = await _turn_on_2fa(auth_service, current_user.id)
+        token = create_access_token(subject=current_user.id)
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "current_password": "password123",
+                "new_password": "newpassword123",
+                "totp_code": pyotp.TOTP(secret).now(),
+            },
+        )
+
+        assert response.status_code == 200
+        assert await _password_matches(auth_service, current_user.id, "newpassword123")
+
+    @pytest.mark.usefixtures("override_get_async_session")
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"full_name": "New Name"},
+            {"full_name": "New Name", "email": "same-me@ensights.com"},
+        ],
+    )
+    async def test_update_me_without_an_email_change_needs_no_proof(
+        self, client: AsyncClient, session: AsyncSession, body: dict[str, str]
+    ) -> None:
+        """Editing the profile, even resending the current email, asks for nothing."""
+        auth_service = _auth_service(session)
+        current_user = await auth_service.register(
+            RegisterRequest(email="same-me@ensights.com", password="password123")
+        )
+        token = create_access_token(subject=current_user.id)
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json=body,
+        )
+
+        assert response.status_code == 200
+        assert response.json()["full_name"] == "New Name"
+
+    @pytest.mark.usefixtures("override_get_async_session")
+    @pytest.mark.parametrize(
+        ("age_seconds", "expected_status", "mails_sent"),
+        [(60, 200, 1), (3600, 401, 0), (None, 401, 0)],
+        ids=["recent", "old", "missing"],
+    )
+    async def test_update_me_email_change_without_a_password_needs_a_recent_sign_in(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        verification_mail: AsyncMock,
+        age_seconds: int | None,
+        expected_status: int,
+        mails_sent: int,
+    ) -> None:
+        """A Google or Apple account proves itself with a recent sign in."""
+        auth_service = _auth_service(session)
+        current_user = await auth_service.register(
+            RegisterRequest(email="social-me@ensights.com", password="password123")
+        )
+        with system_context():
+            await auth_service.user_repository.update(
+                current_user.id, {"hashed_password": generate_unusable_password_hash()}
+            )
+        claims = (
+            {} if age_seconds is None else {"auth_time": int(time.time()) - age_seconds}
+        )
+        token = create_access_token(subject=current_user.id, additional_claims=claims)
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"email": "social-me-new@ensights.com"},
+        )
+
+        assert response.status_code == expected_status
+        assert verification_mail.await_count == mails_sent
 
 
 class TestUsersDelete:
@@ -430,23 +773,54 @@ class TestRevokeUserSessions:
 class TestGdprDeleteMe:
     """Tests for DELETE /api/v1/users/me."""
 
-    @pytest.mark.usefixtures("override_get_async_session")
+    @pytest.mark.usefixtures("override_get_async_session", "no_totp_attempt_counter")
     async def test_delete_me_success(
         self, client: AsyncClient, session: AsyncSession
     ) -> None:
-        """Deleting own account should return 204."""
+        """Deleting own account with the password should return 204."""
         auth_service = _auth_service(session)
         user = await auth_service.register(
             RegisterRequest(email="todelete@ensights.com", password="password123")
         )
         token = create_access_token(subject=user.id)
 
-        response = await client.delete(
+        response = await client.request(
+            "DELETE",
             "/api/v1/users/me",
             headers={"Authorization": f"Bearer {token}"},
+            json={"password": "password123"},
         )
 
         assert response.status_code == 204
+
+    @pytest.mark.usefixtures("override_get_async_session", "no_totp_attempt_counter")
+    @pytest.mark.parametrize("body", [None, {"password": "not-the-password"}])
+    async def test_delete_me_refuses_a_bare_access_token(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        body: dict[str, str] | None,
+    ) -> None:
+        """A stolen access token alone must not delete the account."""
+        auth_service = _auth_service(session)
+        user = await auth_service.register(
+            RegisterRequest(email="keeper@ensights.com", password="password123")
+        )
+        token = create_access_token(subject=user.id)
+
+        response = await client.request(
+            "DELETE",
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json=body,
+        )
+
+        assert response.status_code == 401
+        assert response.json()["detail"]["code"] == "REAUTH_REQUIRED"
+        with system_context():
+            stored = await auth_service.user_repository.get(user.id)
+        assert stored is not None
+        assert stored.deleted_at is None
 
     @pytest.mark.usefixtures("override_get_async_session")
     async def test_delete_me_unauthenticated(self, client: AsyncClient) -> None:
@@ -485,6 +859,9 @@ class TestGdprExportMe:
         assert "activity" in data
         assert "exported_at" in data
         assert data["profile"]["email"] == "toexport@ensights.com"
+        assert data["account"]["email"] == "toexport@ensights.com"
+        assert "hashed_password" not in data["account"]
+        assert "records" in data
 
     @pytest.mark.usefixtures("override_get_async_session")
     async def test_export_my_data_unauthenticated(self, client: AsyncClient) -> None:

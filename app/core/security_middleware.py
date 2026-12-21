@@ -9,13 +9,16 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from starlette.requests import Request
-    from starlette.responses import Response
-
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.middleware.base import RequestResponseEndpoint
+from starlette.datastructures import Headers
+from starlette.datastructures import MutableHeaders
 from starlette.responses import PlainTextResponse
+
+if TYPE_CHECKING:
+    from starlette.types import ASGIApp
+    from starlette.types import Message
+    from starlette.types import Receive
+    from starlette.types import Scope
+    from starlette.types import Send
 
 AI_BOT_PATTERNS: list[re.Pattern] = [
     re.compile(p, re.IGNORECASE)
@@ -88,52 +91,81 @@ _DOCS_CSP = (
 )
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+# Server-rendered HTML with one stylesheet and no JavaScript, so it needs
+# `style-src 'self'` and nothing else. Its own policy rather than a wider
+# default, which every API response would then carry.
+ADMIN_PATH_PREFIX = "/admin"
+
+_ADMIN_CSP = (
+    "default-src 'none'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "form-action 'self'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
+
+
+def _policy_for(path: str) -> str:
+    """The content security policy one path gets."""
+    if path in DOCS_PATHS:
+        return _DOCS_CSP
+    if path == ADMIN_PATH_PREFIX or path.startswith(f"{ADMIN_PATH_PREFIX}/"):
+        return _ADMIN_CSP
+    return _DEFAULT_CSP
+
+
+class SecurityHeadersMiddleware:
     """Adds security-focused HTTP headers and blocks AI bot crawlers."""
 
-    async def dispatch(
-        self, request: Request, call_next: RequestResponseEndpoint
-    ) -> Response:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Add security headers and check user agent.
 
         Args:
-            request: Incoming request
-            call_next: Next middleware or handler
-
-        Returns:
-            Response with security headers
+            scope: The ASGI connection scope.
+            receive: The ASGI receive channel.
+            send: The ASGI send channel, whose response gets the headers.
         """
-        user_agent = request.headers.get("User-Agent", "")
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_headers = Headers(scope=scope)
+        user_agent = request_headers.get("User-Agent", "")
 
         for pattern in AI_BOT_PATTERNS:
             if pattern.search(user_agent):
-                return PlainTextResponse(
-                    "Forbidden",
-                    status_code=403,
+                response = PlainTextResponse("Forbidden", status_code=403)
+                await response(scope, receive, send)
+                return
+
+        policy = _policy_for(scope["path"])
+        is_https = (
+            scope.get("scheme") == "https"
+            or request_headers.get("X-Forwarded-Proto") == "https"
+        )
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Content-Security-Policy"] = policy
+                headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+                headers["Permissions-Policy"] = (
+                    "camera=(), microphone=(), geolocation=(), interest-cohort=()"
                 )
+                headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+                headers["X-DNS-Prefetch-Control"] = "off"
+                headers["X-Download-Options"] = "noopen"
+                headers["X-Permitted-Cross-Domain-Policies"] = "none"
+                if is_https:
+                    headers["Strict-Transport-Security"] = (
+                        "max-age=31536000; includeSubDomains; preload"
+                    )
+            await send(message)
 
-        response = await call_next(request)
-
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = (
-            _DOCS_CSP if request.url.path in DOCS_PATHS else _DEFAULT_CSP
-        )
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Permissions-Policy"] = (
-            "camera=(), microphone=(), geolocation=(), interest-cohort=()"
-        )
-        response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
-        response.headers["X-DNS-Prefetch-Control"] = "off"
-        response.headers["X-Download-Options"] = "noopen"
-        response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
-
-        if (
-            request.url.scheme == "https"
-            or request.headers.get("X-Forwarded-Proto") == "https"
-        ):
-            response.headers["Strict-Transport-Security"] = (
-                "max-age=31536000; includeSubDomains; preload"
-            )
-
-        return response
+        await self.app(scope, receive, send_with_headers)

@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 from uuid import UUID
+from uuid import uuid4
 
 import pyotp
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import close_redis
+from app.core.cache import get_redis
+from app.core.cache import init_redis
 from app.core.encryption import decrypt
 from app.core.encryption import encrypt
 from app.core.security import generate_password_hash
@@ -20,12 +25,15 @@ from app.core.settings import settings
 from app.core.tenant import tenant_context
 from app.schemas.auth import RegisterRequest
 from app.services.auth_service import AuthService
+from app.services.two_factor_service import InvalidProofPasswordError
 from app.services.two_factor_service import InvalidTOTPError
+from app.services.two_factor_service import ProofPasswordRateLimitError
 from app.services.two_factor_service import TwoFactorAlreadyEnabledError
 from app.services.two_factor_service import TwoFactorAuthService
 from app.services.two_factor_service import TwoFactorError
 from app.services.two_factor_service import TwoFactorNotEnabledError
 from app.services.two_factor_service import TwoFactorRateLimitError
+from app.services.two_factor_service import _count_attempt
 
 
 def make_user(
@@ -661,3 +669,196 @@ class TestRecoveryCodeLookupHoldsNoLock:
 
             with pytest.raises(InvalidTOTPError):
                 await service.verify_challenge_with_recovery("token", code)
+
+
+class _DictRedis:
+    """Just enough of Redis for a pending set: SETEX and GETDEL on a dict."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+
+    async def setex(self, key: str, ttl: int, value: str) -> None:
+        del ttl
+        self.values[key] = value
+
+    async def getdel(self, key: str) -> str | None:
+        return self.values.pop(key, None)
+
+
+class TestRenewRecoveryCodes:
+    """Tests for renewing recovery codes with the password."""
+
+    @staticmethod
+    async def _signs_in(service: TwoFactorAuthService, user: object, code: str) -> bool:
+        with (
+            patch.object(
+                service, "_consume_challenge", new_callable=AsyncMock, return_value=user
+            ),
+            patch.object(service, "_check_totp_rate_limit", new_callable=AsyncMock),
+            patch.object(service, "_reset_totp_rate_limit", new_callable=AsyncMock),
+        ):
+            try:
+                await service.verify_challenge_with_recovery("token", code)
+            except InvalidTOTPError:
+                return False
+            return True
+
+    @pytest.mark.anyio
+    async def test_old_codes_work_until_the_new_ones_are_confirmed(
+        self, session: AsyncSession
+    ) -> None:
+        """Abandoning a renewal halfway must never leave no working codes.
+
+        Args:
+            session: Async database session fixture.
+        """
+        from app.models.totp_recovery_code import TotpRecoveryCode
+        from app.models.user import User
+
+        user = User(
+            email="renew-codes@example.com",
+            hashed_password=generate_password_hash("password123"),
+            is_2fa_enabled=True,
+        )
+        session.add(user)
+        await session.commit()
+        await session.refresh(user)
+        old = ["OLD1-AAAA", "OLD2-AAAA"]
+        for code in old:
+            session.add(
+                TotpRecoveryCode(
+                    user_id=user.id, code_hash=generate_password_hash(code)
+                )
+            )
+        await session.commit()
+
+        service = TwoFactorAuthService(session)
+        redis = _DictRedis()
+        with (
+            patch(
+                "app.services.two_factor_service.get_redis",
+                AsyncMock(return_value=redis),
+            ),
+            patch.object(service, "_check_totp_rate_limit", new_callable=AsyncMock),
+            patch.object(service, "_reset_totp_rate_limit", new_callable=AsyncMock),
+        ):
+            new = await service.begin_recovery_code_renewal(user, "password123")
+
+            assert len(new) == settings.TOTP_RECOVERY_CODE_COUNT
+            assert await self._signs_in(service, user, old[0])
+            assert not await self._signs_in(service, user, new[0])
+
+            await service.confirm_recovery_code_renewal(user)
+
+            assert not await self._signs_in(service, user, old[1])
+            assert await self._signs_in(service, user, new[0])
+
+    @pytest.mark.anyio
+    async def test_wrong_password_mints_nothing(self, session: AsyncSession) -> None:
+        """A wrong password should be refused and leave nothing pending.
+
+        Args:
+            session: Async database session fixture.
+        """
+        from app.models.user import User
+
+        user = User(
+            email="renew-wrong@example.com",
+            hashed_password=generate_password_hash("password123"),
+            is_2fa_enabled=True,
+        )
+        session.add(user)
+        await session.commit()
+
+        service = TwoFactorAuthService(session)
+        redis = _DictRedis()
+        with (
+            patch(
+                "app.services.two_factor_service.get_redis",
+                AsyncMock(return_value=redis),
+            ),
+            patch.object(service, "_check_totp_rate_limit", new_callable=AsyncMock),
+        ):
+            with pytest.raises(InvalidTOTPError):
+                await service.begin_recovery_code_renewal(user, "not-the-password")
+            with pytest.raises(TwoFactorError):
+                await service.confirm_recovery_code_renewal(user)
+
+        assert redis.values == {}
+
+
+class _Counter:
+    """Stands in for `fixed_window_count`, to see which counter moved."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+
+    async def __call__(self, key: str, window: int) -> tuple[int, int]:
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key], window
+
+
+class TestPasswordProofAttempts:
+    """Wrong passwords used as proof never spend the TOTP attempts."""
+
+    @pytest.mark.asyncio
+    async def test_guesses_are_limited_on_their_own_counter(
+        self, service: TwoFactorAuthService
+    ) -> None:
+        """The password proof locks out without touching `totp_attempts`."""
+        user = make_user()
+        user.hashed_password = generate_password_hash("correct-password")
+        counter = _Counter()
+
+        with patch("app.services.two_factor_service.fixed_window_count", counter):
+            for _ in range(settings.TOTP_MAX_ATTEMPTS):
+                with pytest.raises(InvalidProofPasswordError):
+                    await service.verify_proof_password(user, "guess")
+            with pytest.raises(ProofPasswordRateLimitError):
+                await service.verify_proof_password(user, "guess")
+
+        assert list(counter.counts) == [f"password_proof_attempts:{user.id}"]
+
+
+class TestAttemptWindow:
+    """An attempt never extends the window it is counted in."""
+
+    @pytest.fixture(autouse=True)
+    async def _redis(self) -> AsyncIterator[None]:
+        """The counter is a Lua script, so only a real Redis runs it."""
+        await init_redis()
+        yield
+        await close_redis()
+
+    @pytest.mark.asyncio
+    async def test_window_ends_at_the_first_attempt_plus_the_ttl(self) -> None:
+        """Later attempts count but leave the expiry where the first put it."""
+        key = f"totp_attempts:window-test-{uuid4()}"
+        redis = await get_redis()
+        try:
+            assert await _count_attempt(key) == 1
+            first_ttl = await redis.ttl(key)
+            assert await _count_attempt(key) == 2
+            assert await _count_attempt(key) == 3
+
+            assert (
+                0 < await redis.ttl(key) <= first_ttl <= settings.TOTP_RATE_LIMIT_WINDOW
+            )
+        finally:
+            await redis.delete(key)
+
+    @pytest.mark.asyncio
+    async def test_a_counter_that_lost_its_ttl_gets_one_back(self) -> None:
+        """A key without an expiry would lock the account for good."""
+        key = f"totp_attempts:window-test-{uuid4()}"
+        redis = await get_redis()
+        try:
+            await _count_attempt(key)
+            await redis.persist(key)
+            assert await redis.ttl(key) == -1
+
+            await _count_attempt(key)
+
+            assert 0 < await redis.ttl(key) <= settings.TOTP_RATE_LIMIT_WINDOW
+        finally:
+            await redis.delete(key)

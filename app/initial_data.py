@@ -37,7 +37,7 @@ async def init() -> None:
         user_result = await session.execute(
             select(User).where(
                 User.email_hash.in_(  # type: ignore[attr-defined]
-                    crypto.hash_candidates_for_search(settings.FIRST_SUPERUSER_EMAIL)
+                    crypto.hash_candidates_for_email(settings.FIRST_SUPERUSER_EMAIL)
                 )
             )
         )
@@ -45,7 +45,11 @@ async def init() -> None:
 
         if not existing_user:
             password_hash = generate_password_hash(settings.FIRST_SUPERUSER_PASSWORD)
-            user = User(
+            # `email_hash` is intentionally absent: the `_sync_email_hash`
+            # listener in `app.models.user` derives it from `email` on
+            # assignment, so passing it here would be overwritten. mypy 2.3.1
+            # started reporting the omission as a missing argument.
+            user = User(  # type: ignore[call-arg]
                 email=settings.FIRST_SUPERUSER_EMAIL,
                 hashed_password=password_hash,
                 full_name=settings.FIRST_SUPERUSER_FULL_NAME,
@@ -145,11 +149,15 @@ def _setup_metabase(password: str) -> None:
                 raise
             logger.info("The metabase_readonly role already exists")
 
+        # `GRANT` is DDL and cannot take a bound parameter either, so the
+        # database name is quoted as an identifier rather than wrapped in
+        # double quotes by hand. A name carrying a quote of its own would
+        # otherwise end the identifier and run as SQL.
+        quoted_database = psycopg_sql.Identifier(
+            settings.POSTGRESQL_DATABASE
+        ).as_string(None)
         conn.execute(
-            text(
-                "GRANT CONNECT ON DATABASE "
-                f'"{settings.POSTGRESQL_DATABASE}" TO metabase_readonly'
-            ),
+            text(f"GRANT CONNECT ON DATABASE {quoted_database} TO metabase_readonly"),
         )
 
     engine.dispose()

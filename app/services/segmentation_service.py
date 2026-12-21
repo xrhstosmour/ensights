@@ -66,7 +66,9 @@ class SegmentationService:
         self.session = session
         self.metrics = BusinessMetricsRepository(session)
 
-    def _scope(self, query: Select[Any], *models: Any) -> Select[Any]:  # noqa: ANN401
+    def _scope(
+        self, query: Select[*tuple[Any, ...]], *models: Any
+    ) -> Select[*tuple[Any, ...]]:  # noqa: ANN401
         """Restrict a query to the current tenant and to live rows.
 
         Args:
@@ -115,7 +117,7 @@ class SegmentationService:
             Feature rows keyed by region name.
         """
         month = func.date_trunc(literal("month"), col(Order.ordered_at))
-        query: Select[Any] = (
+        query: Select[*tuple[Any, ...]] = (
             select(
                 col(Region.name).label("key"),
                 func.sum(col(OrderItem.line_total)).label("revenue"),

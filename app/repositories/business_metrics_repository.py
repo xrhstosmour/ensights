@@ -8,6 +8,7 @@ is kept separate and clearly labelled.
 
 from __future__ import annotations
 
+from datetime import UTC
 from datetime import datetime
 from typing import TYPE_CHECKING
 from typing import Any
@@ -44,7 +45,9 @@ class BusinessMetricsRepository:
         """
         self.session = session
 
-    def _scope(self, query: Select[Any], *models: Any) -> Select[Any]:  # noqa: ANN401
+    def _scope(
+        self, query: Select[*tuple[Any, ...]], *models: Any
+    ) -> Select[*tuple[Any, ...]]:  # noqa: ANN401
         """Restrict a query to the current tenant and to live rows.
 
         Args:
@@ -75,10 +78,10 @@ class BusinessMetricsRepository:
 
     def _window(
         self,
-        query: Select[Any],
+        query: Select[*tuple[Any, ...]],
         start: datetime | None,
         end: datetime | None,
-    ) -> Select[Any]:
+    ) -> Select[*tuple[Any, ...]]:
         """Apply an optional reporting window to a sales query.
 
         Args:
@@ -130,7 +133,7 @@ class BusinessMetricsRepository:
         period = func.date_trunc(literal(granularity), col(Order.ordered_at)).label(
             "period"
         )
-        sales_query: Select[Any] = (
+        sales_query: Select[*tuple[Any, ...]] = (
             select(
                 period,
                 func.count(func.distinct(col(Order.id))).label("orders"),
@@ -146,7 +149,7 @@ class BusinessMetricsRepository:
         refund_period = func.date_trunc(
             literal(granularity), col(ProductReturn.returned_at)
         ).label("period")
-        refund_query: Select[Any] = (
+        refund_query: Select[*tuple[Any, ...]] = (
             select(
                 refund_period,
                 func.sum(col(ProductReturn.amount)).label("refunds"),
@@ -198,7 +201,7 @@ class BusinessMetricsRepository:
             Customer, repeat-customer and one-off counts with the repeat rate,
             average orders per customer and average order value.
         """
-        orders_per_customer: Select[Any] = (
+        orders_per_customer: Select[*tuple[Any, ...]] = (
             select(
                 col(Order.customer_id).label("customer_id"),
                 func.count(func.distinct(col(Order.id))).label("orders"),
@@ -225,7 +228,7 @@ class BusinessMetricsRepository:
         repeat_customers = int(row["repeat_customers"] or 0) if row else 0
         orders = int(row["orders"] or 0) if row else 0
 
-        revenue_query: Select[Any] = select(
+        revenue_query: Select[*tuple[Any, ...]] = select(
             func.sum(col(OrderItem.line_total)).label("revenue"),
             func.count(func.distinct(col(Order.id))).label("orders"),
         ).join(Order, col(Order.id) == col(OrderItem.order_id))
@@ -272,7 +275,7 @@ class BusinessMetricsRepository:
         """
         month = func.date_trunc(literal("month"), col(Order.ordered_at))
 
-        activity: Select[Any] = (
+        activity: Select[*tuple[Any, ...]] = (
             select(
                 col(Order.customer_id).label("customer_id"),
                 month.label("activity_month"),
@@ -380,14 +383,16 @@ class BusinessMetricsRepository:
             value, first and last purchase.
         """
         if reference is None:
-            latest_query: Select[Any] = select(func.max(col(Order.ordered_at)))
+            latest_query: Select[*tuple[Any, ...]] = select(
+                func.max(col(Order.ordered_at))
+            )
             latest_query = self._scope(latest_query, Order)
             latest_query = self._window(latest_query, start, end)
             latest_result = await self.session.execute(latest_query)
-            reference = latest_result.scalar() or datetime.now(tz=None)
+            reference = latest_result.scalar() or datetime.now(UTC)
 
         last_purchase = func.max(col(Order.ordered_at))
-        query: Select[Any] = (
+        query: Select[*tuple[Any, ...]] = (
             select(
                 col(Customer.external_identifier).label("customer_identifier"),
                 col(Region.name).label("region"),

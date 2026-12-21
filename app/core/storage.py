@@ -1,4 +1,4 @@
-"""Blob storage service for MinIO / S3-compatible object storage.
+"""Blob storage service for S3-compatible object storage.
 
 Provides upload, download, delete, and presigned URL generation.
 Image files get a thumbnail and dimensions generated asynchronously
@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import re
 import warnings
 from typing import Any
 from urllib.parse import quote
@@ -49,7 +50,8 @@ INLINE_SAFE_MIMETYPES = frozenset(
 _BUCKET_NOT_FOUND_CODES = {"404", "NoSuchBucket"}
 
 # The only delete_object failures that mean "the object is already gone".
-# S3 and MinIO both answer a delete for a missing key with a success, so in
+# Every S3-compatible server answers a delete for a missing key with a
+# success, so in
 # practice these are belt and braces. Anything outside this set, AccessDenied
 # above all, means the delete did not happen.
 _OBJECT_NOT_FOUND_CODES = {"404", "NoSuchKey"}
@@ -72,7 +74,8 @@ def _s3_client() -> Any:  # noqa: ANN401
         kwargs: dict[str, Any] = {}
         if settings.STORAGE_ENDPOINT:
             kwargs["endpoint_url"] = settings.STORAGE_ENDPOINT
-            # MinIO uses path-style addressing by default.
+            # A self-hosted gateway is addressed by path rather than by
+            # virtual host, and signs with SigV4.
             kwargs["config"] = boto3.session.Config(signature_version="s3v4")
         _cached_s3_client = session.client("s3", **kwargs)
     return _cached_s3_client
@@ -141,6 +144,50 @@ def _build_thumbnail(content: bytes, mimetype: str) -> tuple[int, int, bytes]:
     return width, height, thumb_buffer.getvalue()
 
 
+def strip_image_metadata(content: bytes) -> bytes:
+    """Return an image without its EXIF, the camera's location included.
+
+    A phone writes where a photo was taken into it, and the original is
+    what other people download. Only re-encoded when there is metadata to
+    drop, upright as the orientation tag said, keeping its colour profile.
+    Content PIL cannot read the metadata of, and animations, are returned
+    as they came.
+
+    Raises:
+        PIL.Image.DecompressionBombError: If the image decodes to more than
+            `MAX_IMAGE_PIXELS`, as `_build_thumbnail` refuses.
+        OSError: If the metadata reads but the pixels do not, a truncated
+            photo, which cannot be stored without keeping its location.
+    """
+    import PIL.Image
+    import PIL.ImageOps
+
+    PIL.Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PIL.Image.DecompressionBombWarning)
+        try:
+            image = PIL.Image.open(io.BytesIO(content))
+            exif = image.getexif()
+            frames = getattr(image, "n_frames", 1)
+        except OSError:
+            return content
+        # Re-encoding an animation would keep only its first frame.
+        if not exif or frames > 1:
+            return content
+        image_format = image.format
+        icc_profile = image.info.get("icc_profile")
+        upright = PIL.ImageOps.exif_transpose(image)
+
+    options: dict[str, Any] = {"exif": b""}
+    if icc_profile:
+        options["icc_profile"] = icc_profile
+    if image_format == "JPEG":
+        options["quality"] = 95
+    output = io.BytesIO()
+    upright.save(output, format=image_format, **options)
+    return output.getvalue()
+
+
 def _attachment_disposition(filename: str | None) -> str:
     """Build a `Content-Disposition: attachment` value for `filename`.
 
@@ -151,7 +198,11 @@ def _attachment_disposition(filename: str | None) -> str:
     """
     if not filename:
         return "attachment"
-    safe_ascii = filename.encode("ascii", "ignore").decode().replace('"', "")
+    # Control characters go too: a CR or LF in a header value is a second
+    # header, and not every storage gateway refuses it.
+    safe_ascii = re.sub(
+        r'[\x00-\x1f\x7f"]', "", filename.encode("ascii", "ignore").decode()
+    )
     encoded = quote(filename, safe="")
     return f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{encoded}"
 
@@ -233,7 +284,8 @@ async def download_object(object_key: str, bucket: str | None = None) -> bytes:
     bucket = bucket or settings.STORAGE_BUCKET
     client = _s3_client()
     response = await asyncio.to_thread(client.get_object, Bucket=bucket, Key=object_key)
-    return await asyncio.to_thread(response["Body"].read)
+    data: bytes = await asyncio.to_thread(response["Body"].read)
+    return data
 
 
 async def upload_file(
@@ -244,7 +296,7 @@ async def upload_file(
 ) -> tuple[str, str]:
     """Upload file bytes to blob storage.
 
-    Computes the SHA-256 hash and uploads the original to MinIO/S3.
+    Computes the SHA-256 hash and uploads the original to object storage.
     Image thumbnails and dimensions are generated afterward by
     ``app.tasks.storage.generate_thumbnail_task``, not inline, so this
     call doesn't hold the request open for the resize.
@@ -299,15 +351,85 @@ async def get_download_url(
     client = _s3_client()
     bucket = bucket or settings.STORAGE_BUCKET
     parameters: dict[str, Any] = {"Bucket": bucket, "Key": object_key}
+    if mimetype is not None:
+        # The verified type from the row, not whatever `ContentType` the
+        # last write to this key stored. Keys are content hashes, so two
+        # uploads of the same bytes declared as different types share one
+        # object, and the later write would otherwise decide how a browser
+        # renders a URL whose disposition was chosen for the other type.
+        parameters["ResponseContentType"] = mimetype
     if mimetype is not None and mimetype not in INLINE_SAFE_MIMETYPES:
         parameters["ResponseContentDisposition"] = _attachment_disposition(filename)
+
+    # The signature covers a timestamp at second resolution, so signing the
+    # same object twice produces two different URLs. Clients cache images by
+    # URL, so a feed that embeds these was re-downloading every photo and
+    # every avatar on each load, having just been handed a new address for
+    # bytes it already had.
+    #
+    # Cached for half the validity rather than all of it, so a URL handed
+    # out at the end of the window still has half its life left to be
+    # fetched with.
+    cache_key = _download_url_cache_key(bucket, object_key, parameters)
+    cached = await _cached_download_url(cache_key)
+    if cached is not None:
+        return cached
+
+    # `Params`, not `Parameters`: boto3 rejects the latter outright, so
+    # every download URL raised `TypeError` rather than being signed.
     url = await asyncio.to_thread(
         client.generate_presigned_url,
         "get_object",
-        Parameters=parameters,
+        Params=parameters,
         ExpiresIn=expires_in,
     )
+    await _remember_download_url(cache_key, cast(str, url), expires_in // 2)
     return cast(str, url)
+
+
+def _download_url_cache_key(
+    bucket: str,
+    object_key: str,
+    parameters: dict[str, Any],
+) -> str:
+    """The cache key for one signed URL.
+
+    The disposition is part of it because the same object signed with and
+    without one is two different URLs, and handing out the wrong one would
+    make a browser download a photo instead of showing it.
+    """
+    disposition = parameters.get("ResponseContentDisposition", "")
+    digest = hashlib.sha256(
+        f"{bucket}\n{object_key}\n{disposition}".encode()
+    ).hexdigest()
+    return f"presigned_url:{digest}"
+
+
+async def _cached_download_url(cache_key: str) -> str | None:
+    """Read a previously signed URL, or None.
+
+    Redis being unavailable must not stop a download, so a failure here
+    falls through to signing a fresh URL.
+    """
+    from app.core.cache import get_cache
+
+    try:
+        cached = await (await get_cache()).get(cache_key)
+    except Exception:
+        return None
+    return cached if isinstance(cached, str) else None
+
+
+async def _remember_download_url(cache_key: str, url: str, ttl: int) -> None:
+    """Keep a signed URL so the next caller is handed the same one."""
+    from app.core.cache import get_cache
+
+    if ttl <= 0:
+        return
+    try:
+        await (await get_cache()).set(cache_key, url, ttl=ttl)
+    except Exception:
+        logger.warning("presigned_url_cache_write_failed", object_key=cache_key)
 
 
 async def delete_object(

@@ -7,6 +7,11 @@ from sqlalchemy import pool
 from app.core.settings import settings
 from app.models.base import SQLModel
 
+# Imported for its side effect: every model module has to be loaded before
+# `SQLModel.metadata` is read, or autogenerate sees an empty schema and
+# proposes dropping every table that is not in it.
+import app.models  # noqa: F401  # isort: skip
+
 config = context.config
 
 if config.config_file_name is not None:
@@ -27,6 +32,26 @@ if not config.get_main_option("sqlalchemy.url"):
     )
 
 
+def _include_object(
+    database_object,  # noqa: ANN001
+    name,  # noqa: ANN001
+    type_,  # noqa: ANN001
+    reflected,  # noqa: ANN001, ARG001
+    compare_to,  # noqa: ANN001, ARG001
+) -> bool:
+    """Hide objects autogenerate cannot see the definition of.
+
+    The trigram and full-text indexes are created with raw
+    `CREATE INDEX ... USING gin` inside earlier migrations rather than
+    declared on a model, so every autogenerate run, and `alembic check` in a
+    generated project's CI, reads them as orphans and proposes dropping them.
+    """
+    del database_object
+    return not (
+        type_ == "index" and name is not None and name.endswith(("_trgm", "_fts"))
+    )
+
+
 def run_migrations_offline() -> None:
     url = config.get_main_option("sqlalchemy.url")
     context.configure(
@@ -34,6 +59,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        include_object=_include_object,
     )
 
     with context.begin_transaction():
@@ -51,6 +77,7 @@ def run_migrations_online() -> None:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
+            include_object=_include_object,
         )
 
         with context.begin_transaction():

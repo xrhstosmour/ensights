@@ -14,16 +14,28 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import delete as sa_delete
+from sqlalchemy import select
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import SYSTEM_TENANT_ID
+from app.core.email import mask_email
 from app.core.encryption import encrypted_column_names
 from app.core.logging import get_logger
+from app.core.security import TokenRateLimitError
 from app.core.security import generate_password_hash
+from app.core.security import is_password_usable
+from app.core.security import purge_user_tokens
+from app.core.security import revoke_apple_token
 from app.core.security import verify_password
+from app.core.settings import settings
+from app.core.storage import delete_object
 from app.models.api_key import APIKey
 from app.models.audit_log import AuditAction
+from app.models.audit_log import AuditLog
+from app.models.file import File
+from app.models.oauth_account import OAuthAccount
+from app.models.oauth_account import OAuthProvider
 from app.models.totp_recovery_code import TotpRecoveryCode
 from app.models.user import User
 from app.models.user import UserRole
@@ -33,6 +45,10 @@ from app.repositories.user_repository import UserRepository
 from app.schemas.user import UserCreate
 from app.schemas.user import UserUpdate
 from app.schemas.user import UserUpdateMe
+from app.services.auth_service import AuthService
+from app.services.personal_data_service import PersonalDataService
+from app.services.username import UsernameTakenError
+from app.services.username import resolve_username_change
 
 logger = get_logger("service.user")
 
@@ -72,6 +88,7 @@ class UserService:
         self.session = session
         self.user_repository = UserRepository(session)
         self.audit_repository = AuditLogRepository(session)
+        self.personal_data = PersonalDataService(session)
 
     async def get_by_id(self, user_id: UUID) -> User | None:
         """Get user by ID.
@@ -239,18 +256,22 @@ class UserService:
         if data.role is not None:
             update_data["role"] = data.role
 
-        # Check for email conflicts if email is being changed.
-        email = update_data.get("email")
-        if isinstance(email, str) and email != user.email:
-            existing = await self.user_repository.get_by_email(email)
-            if existing:
-                raise UserServiceError("Email already in use")
+        # A new address waits in `pending_email` until its link is opened.
+        email_pending = (
+            data.email is not None
+            and data.email != user.email
+            and await self._is_new_address(user, data.email)
+        )
+        if email_pending:
+            update_data["pending_email"] = update_data.pop("email")
 
         if update_data:
             updated_user = await self.user_repository.update(user_id, update_data)
             if not updated_user:
                 return None
             user = updated_user
+            if email_pending:
+                await self._request_email_change(user, by_administrator=True)
 
             # Log update. `changes` lands in `AuditLog.changes`, a plain
             # unencrypted JSON column, so PII values (e.g. the new email)
@@ -278,9 +299,11 @@ class UserService:
     ) -> User:
         """Update own profile.
 
-        Supports updating name, email, phone, and password with proper
-        verification. When email changes or a new password is set, the
-        current_password must be provided and verified.
+        Supports updating name, handle, bio, avatar, email, phone, and
+        password with proper verification. A new password needs the
+        current_password, and so does a new email when the account has a
+        password. A new email waits in `pending_email` until its link is
+        opened, and a new password cancels a change still waiting.
 
         Args:
             user: Current user
@@ -290,7 +313,8 @@ class UserService:
             Updated User
 
         Raises:
-            UserServiceError: On validation failure or email conflict.
+            UserServiceError: On validation failure, email conflict, or a
+                handle somebody else already holds.
         """
         update_data: dict[str, object] = {}
         if data.email is not None:
@@ -299,12 +323,31 @@ class UserService:
             update_data["full_name"] = data.full_name
         if "phone" in data.model_fields_set:
             update_data["phone"] = data.phone
+        if "bio" in data.model_fields_set:
+            update_data["bio"] = data.bio
+        if "avatar_file_id" in data.model_fields_set:
+            update_data["avatar_file_id"] = data.avatar_file_id
+        if data.username is not None:
+            try:
+                update_data.update(
+                    await resolve_username_change(
+                        self.user_repository,
+                        user.id,
+                        data.username,
+                    )
+                )
+            except UsernameTakenError as error:
+                raise UserServiceError(str(error)) from error
 
         email_changing = isinstance(data.email, str) and data.email != user.email
         password_changing = data.new_password is not None
 
-        # Require current_password for email change or password change.
-        if email_changing or password_changing:
+        # An account made by a Google or Apple sign in has no password to
+        # give, so its email change rests on the step-up in `update_me`
+        # alone, a recent sign in or its authenticator code.
+        if password_changing or (
+            email_changing and is_password_usable(user.hashed_password)
+        ):
             if not data.current_password:
                 raise UserServiceError("Current password is required for this change")
             if not await asyncio.to_thread(
@@ -312,11 +355,19 @@ class UserService:
             ):
                 raise UserServiceError("Current password is incorrect")
 
-        # Check email uniqueness before updating.
-        if email_changing:
-            existing = await self.user_repository.get_by_email(data.email)  # type: ignore[arg-type]
-            if existing:
-                raise UserServiceError("Email already in use")
+        # A new address waits in `pending_email` until its link is opened.
+        # A new password cancels a change still waiting, as a reset does,
+        # since that is how the owner takes back an account somebody else
+        # changed.
+        email_pending = (
+            data.email is not None
+            and data.email != user.email
+            and await self._is_new_address(user, data.email)
+        )
+        if email_pending:
+            update_data["pending_email"] = update_data.pop("email")
+        elif password_changing and user.pending_email is not None:
+            update_data["pending_email"] = None
 
         # Hash new password if provided.
         if password_changing:
@@ -337,9 +388,94 @@ class UserService:
             updated_user = await self.user_repository.update(user.id, update_data)
             if updated_user is None:
                 return user
+            # The purge revokes verification links too, so it runs before
+            # the new one goes out.
+            if password_changing:
+                await purge_user_tokens(user.id)
+            if email_pending:
+                await self._request_email_change(updated_user)
 
         refreshed_user = await self.user_repository.get(user.id)
         return refreshed_user or user
+
+    async def _is_new_address(self, user: User, email: str) -> bool:
+        """Whether moving `user` to `email` has to wait for its link.
+
+        Lookups ignore letter case, so the account's own address typed in
+        another case finds the account itself. That one applies at once,
+        there is nothing new to prove.
+
+        Args:
+            user: The user changing address.
+            email: The address asked for.
+
+        Returns:
+            True when no account holds the address yet.
+
+        Raises:
+            UserServiceError: If another account holds the address.
+        """
+        existing = await self.user_repository.get_by_email(email)
+        if existing and existing.id != user.id:
+            raise UserServiceError("Email already in use")
+        return existing is None
+
+    async def _request_email_change(
+        self, user: User, *, by_administrator: bool = False
+    ) -> None:
+        """Tell the current address of the change, then mail the new one its link.
+
+        Called once `user.pending_email` holds the new address. Links mailed
+        to the current address stay good, it is still the account's address
+        until the new one is proven, see `AuthService.verify_user`. The
+        per-user cooldown on verification mail is swallowed, as elsewhere,
+        the person can ask again from `POST /auth/send-verification-email`.
+        The notice goes first and never raises, so the owner hears of a
+        request even when its link cannot go out.
+
+        Args:
+            user: The user, with the new address pending.
+            by_administrator: Whether an administrator asked for the change,
+                which the notice tells the owner.
+        """
+        self._send_email_change_notice(user, by_administrator=by_administrator)
+        try:
+            await AuthService(self.session).send_verification_email(user)
+        except TokenRateLimitError:
+            logger.info("verification_email_throttled", user_id=str(user.id))
+
+    def _send_email_change_notice(self, user: User, *, by_administrator: bool) -> None:
+        """Tell the account's current address that a change of email waits.
+
+        Moving the address moves where password resets go, so this mail is how
+        the owner hears of a change they did not ask for, while a reset from
+        this address can still cancel it. The new address is masked, since the
+        current mailbox may no longer be the owner's, and the mail holds no
+        name and nothing to click. A failed dispatch is logged and the change
+        still waits for its link.
+
+        Args:
+            user: The user, with the new address pending.
+            by_administrator: Whether an administrator asked for the change.
+        """
+        from app.tasks.email import send_template_email_task
+
+        subject = f"A request to change your email, {settings.PRODUCT_NAME}"
+        try:
+            send_template_email_task.delay(
+                to_email=user.email,
+                subject=subject,
+                template_name="email_change_notice.html",
+                context={
+                    "by_administrator": by_administrator,
+                    "masked_email": mask_email(str(user.pending_email)),
+                    "project": settings.PRODUCT_NAME,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "email_task_dispatch_failed", user_id=str(user.id), subject=subject
+            )
 
     async def delete(
         self,
@@ -379,10 +515,14 @@ class UserService:
         """Self-service account deletion (GDPR Article 17).
 
         Revokes all API keys, anonymizes personal fields (email, phone,
-        full_name, hashed_password), clears 2FA (TOTP secret, recovery
-        codes, WebAuthn credentials), soft-deletes the account, and
-        increments `token_version` to immediately invalidate all
-        outstanding JWTs. Logs the deletion in the audit trail.
+        full_name, hashed_password, username, avatar), clears 2FA (TOTP
+        secret, recovery codes, WebAuthn credentials), deletes every file
+        the account uploaded along with its stored bytes, drops the email
+        from the account's audit entries, unlinks every OAuth provider and
+        revokes the Sign in with Apple authorization, soft-deletes the
+        account, and increments `token_version` to immediately invalidate
+        all outstanding JWTs. Logs the deletion in the audit trail, by id
+        only.
 
         Args:
             user: The authenticated user requesting deletion.
@@ -417,6 +557,34 @@ class UserService:
                 )
             )
 
+            # The links hold the provider's email and the refresh tokens, so
+            # they go, which also lets the same provider identity sign up
+            # again. Apple's tokens are kept aside to revoke once the rows
+            # are gone.
+            links = list(
+                (
+                    await self.session.execute(
+                        select(OAuthAccount).where(
+                            OAuthAccount.user_id == user.id  # type: ignore[arg-type]
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            apple_tokens = [
+                (link.refresh_token, link.refresh_token_client_id)
+                for link in links
+                if link.provider == OAuthProvider.APPLE
+                and link.refresh_token
+                and link.refresh_token_client_id
+            ]
+            await self.session.execute(
+                sa_delete(OAuthAccount).where(
+                    OAuthAccount.user_id == user.id  # type: ignore[arg-type]
+                )
+            )
+
             # Anonymize personal fields to satisfy GDPR Article 17 right to erasure.
             # `phone`/`email` reassignment here goes through `User.update()`,
             # which sets attributes on a loaded instance rather than issuing a
@@ -431,6 +599,7 @@ class UserService:
                 user.id,
                 {
                     "email": anonymized_email,
+                    "pending_email": None,
                     "phone": None,
                     "full_name": None,
                     "hashed_password": placeholder_hash,
@@ -438,22 +607,104 @@ class UserService:
                     "totp_secret_encrypted": None,
                     "totp_confirmed_at": None,
                     "token_version": User.token_version + 1,
+                    # A handle and a face identify a person as surely as an
+                    # email does, and the handle would otherwise stay taken.
+                    "username": None,
+                    "username_normalized": None,
+                    "avatar_file_id": None,
                 },
+            )
+
+            # Every file this account uploaded is its own, the dedup key is
+            # per uploader, so none of it is shared with anybody else.
+            files = list(
+                (
+                    await self.session.execute(
+                        select(File).where(
+                            File.uploaded_by == user.id,  # type: ignore[arg-type]
+                            File.deleted_at.is_(None),  # type: ignore[union-attr]
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if files:
+                await self.session.execute(
+                    sa_update(File)
+                    .where(File.id.in_([file.id for file in files]))  # type: ignore[attr-defined]
+                    .values(deleted_at=now)
+                )
+
+            # The trail of what the account did is kept, but no longer says
+            # whose email it was.
+            await self.session.execute(
+                sa_update(AuditLog)
+                .where(AuditLog.actor_id == str(user.id))  # type: ignore[arg-type]
+                .values(actor_email=None)
             )
 
             # Soft-delete the record (token already bumped above).
             await self.user_repository.delete(user.id)
 
+        await self._purge_stored_objects(files)
+        await self._revoke_apple_authorizations(apple_tokens, user.id)
+
         await self.audit_repository.log_user_action_safe(
             action=AuditAction.ACCOUNT_DELETION,
             user_id=user.id,
             tenant_id=tenant_id,
-            email=user.email,
+            email=None,
             resource_type="user",
             resource_id=str(user.id),
         )
 
         logger.info("account_self_deleted", user_id=str(user.id))
+
+    async def _purge_stored_objects(self, files: list[File]) -> None:
+        """Remove deleted files' bytes from storage, one failure at a time.
+
+        Runs after the rows are gone from every read, so a storage outage
+        leaves an orphaned object to find in the log rather than an account
+        that cannot be deleted.
+
+        Args:
+            files: The file rows whose objects should stop existing.
+        """
+        for file in files:
+            keys = [file.thumbnail_object_key, file.object_key]
+            for key in [key for key in keys if key]:
+                try:
+                    await delete_object(object_key=key, bucket=file.bucket)
+                except Exception:
+                    logger.warning(
+                        "deleted_account_object_left_behind",
+                        file_id=str(file.id),
+                        exc_info=True,
+                    )
+
+    async def _revoke_apple_authorizations(
+        self, tokens: list[tuple[str, str]], user_id: UUID
+    ) -> None:
+        """Revoke a deleted account's Sign in with Apple tokens.
+
+        Like the storage purge, runs once the account is gone, so Apple
+        being unreachable leaves a log line to act on rather than an
+        account that cannot be deleted.
+
+        Args:
+            tokens: Each refresh token with the client it was issued to.
+            user_id: The deleted account, for the log.
+        """
+        for refresh_token, client_id in tokens:
+            try:
+                await revoke_apple_token(refresh_token, client_id)
+            except Exception:
+                logger.warning(
+                    "deleted_account_apple_token_not_revoked",
+                    user_id=str(user_id),
+                    exc_info=True,
+                )
 
     async def revoke_all_sessions(
         self,
@@ -524,6 +775,7 @@ class UserService:
         profile: dict[str, Any] = {
             "id": str(user.id),
             "email": user.email,
+            "pending_email": user.pending_email,
             "full_name": user.full_name,
             "is_active": user.is_active,
             "is_verified": user.is_verified,
@@ -574,6 +826,10 @@ class UserService:
             for log in activity_logs
         ]
 
+        # Every other row that leads back to the account, the project's
+        # tables included, as classified in `app.core.personal_data`.
+        personal_data = await self.personal_data.collect(user.id)
+
         await self.audit_repository.log_user_action_safe(
             action=AuditAction.DATA_EXPORT,
             user_id=user.id,
@@ -592,4 +848,6 @@ class UserService:
             "activity": activity,
             "activity_total": activity_total,
             "activity_truncated": activity_total > len(activity),
+            "account": personal_data["account"],
+            "records": personal_data["records"],
         }

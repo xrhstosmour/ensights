@@ -1,7 +1,7 @@
 """File upload and management API routes.
 
 Provides endpoints for uploading, downloading, and managing files
-stored in MinIO / S3-compatible blob storage.
+stored in S3-compatible blob storage.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ async def upload_file(
         )
     except FileTooLargeError as e:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=str(e),
         ) from e
     except FileTypeMismatchError as e:

@@ -169,6 +169,19 @@ def disable_rate_limit_fixture(monkeypatch: pytest.MonkeyPatch) -> Generator[Non
     monkeypatch.setattr("app.dependencies.check_user_rate_limit", _no_op)
     monkeypatch.setattr("app.dependencies.check_api_key_rate_limit", _no_op)
 
+    # Login attempt counters live in Redis for a quarter of an hour, so tests
+    # that log in with a shared email would throttle each other.
+    async def _no_retry_after(  # noqa: ANN401
+        *_args: Any,  # noqa: ANN401
+        **_kwargs: Any,  # noqa: ANN401
+    ) -> int:
+        return 0
+
+    monkeypatch.setattr(
+        "app.services.auth_service.count_login_attempt", _no_retry_after
+    )
+    monkeypatch.setattr("app.services.auth_service.clear_login_attempts", _no_op)
+
     # check_auth_rate_limit is wired via `dependencies=[Depends(check_auth_rate_limit)]`
     # on the route decorators, so FastAPI captures the callable at import time.
     # Overriding the module attribute via monkeypatch would not reach it; use
@@ -201,6 +214,8 @@ def disable_token_blacklist_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
         return True
 
     monkeypatch.setattr("app.dependencies.is_token_blacklisted", _not_blacklisted)
+    monkeypatch.setattr("app.admin.session.is_token_blacklisted", _not_blacklisted)
+    monkeypatch.setattr("app.admin.session.blacklist_token", _noop_blacklist)
     monkeypatch.setattr("app.core.security.blacklist_token", _noop_blacklist)
     monkeypatch.setattr("app.services.auth_service.blacklist_token", _noop_blacklist)
     monkeypatch.setattr(
@@ -209,6 +224,26 @@ def disable_token_blacklist_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "app.services.auth_service.claim_token_for_rotation", _claim_succeeds
     )
+    # The global limiter reads this flag per request, tests of it turn it back on.
+    monkeypatch.setattr(
+        "app.api.global_rate_limit.settings.RATE_LIMIT_GLOBAL_ENABLED", False
+    )
+    # Revoking mailed links reaches Redis too, tests that care for it patch
+    # their own.
+    monkeypatch.setattr("app.services.auth_service.purge_user_tokens", _noop_blacklist)
+    monkeypatch.setattr("app.services.user_service.purge_user_tokens", _noop_blacklist)
+
+
+@pytest.fixture(name="no_minimum_age", autouse=True)
+def no_minimum_age_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn `MINIMUM_AGE` off whatever a local `.env` sets.
+
+    Once it is set, registration refuses an account without the age
+    confirmation, which failed every test that signs somebody up on a
+    machine whose `.env` sets it while CI, which leaves it unset, passed.
+    Tests of the age limit set it themselves.
+    """
+    monkeypatch.setattr(settings, "MINIMUM_AGE", 0)
 
 
 @pytest.fixture(name="override_get_redis", autouse=True)
@@ -231,6 +266,23 @@ def override_get_redis_fixture() -> None:
         app.dependency_overrides.pop(get_redis, None)
 
 
+@pytest.fixture(name="no_totp_attempt_counter")
+def no_totp_attempt_counter_fixture() -> Generator[None]:
+    """Stand in for the Redis counters behind the TOTP and password proof attempt limits."""
+    from unittest.mock import AsyncMock
+    from unittest.mock import patch
+
+    from app.services.two_factor_service import TwoFactorAuthService
+
+    with (
+        patch.object(TwoFactorAuthService, "_check_totp_rate_limit", AsyncMock()),
+        patch.object(TwoFactorAuthService, "_reset_totp_rate_limit", AsyncMock()),
+        patch.object(TwoFactorAuthService, "_check_password_proof_limit", AsyncMock()),
+        patch.object(TwoFactorAuthService, "_reset_password_proof_limit", AsyncMock()),
+    ):
+        yield
+
+
 @pytest.fixture(name="override_settings")
 def override_settings_fixture() -> Settings:
     """Override settings for testing."""
@@ -242,6 +294,7 @@ def override_settings_fixture() -> Settings:
         POSTGRESQL_PASSWORD="test-password",
         FIRST_SUPERUSER_PASSWORD="test-password",
         RABBITMQ_PASSWORD="test-password",
+        REDIS_PASSWORD="test",
         CRYPTO_KEY="dGVzdC1rZXktMzItYnl0ZXMtbG9uZw==",
     )
 

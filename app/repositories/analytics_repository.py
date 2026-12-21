@@ -79,7 +79,9 @@ class AnalyticsRepository:
         """
         self.session = session
 
-    def _scope(self, query: Select[Any], *models: Any) -> Select[Any]:  # noqa: ANN401
+    def _scope(
+        self, query: Select[*tuple[Any, ...]], *models: Any
+    ) -> Select[*tuple[Any, ...]]:  # noqa: ANN401
         """Restrict a query to the current tenant and to live rows.
 
         Args:
@@ -110,10 +112,10 @@ class AnalyticsRepository:
 
     def _sales_window(
         self,
-        query: Select[Any],
+        query: Select[*tuple[Any, ...]],
         start: datetime | None,
         end: datetime | None,
-    ) -> Select[Any]:
+    ) -> Select[*tuple[Any, ...]]:
         """Apply an optional reporting window to a sales query.
 
         Args:
@@ -147,7 +149,7 @@ class AnalyticsRepository:
             Rows of stock code, description, units sold, revenue and orders.
         """
         revenue = func.sum(col(OrderItem.line_total)).label("revenue")
-        query: Select[Any] = (
+        query: Select[*tuple[Any, ...]] = (
             select(
                 col(Product.stock_code).label("stock_code"),
                 col(Product.description).label("description"),
@@ -187,7 +189,7 @@ class AnalyticsRepository:
             Rows of customer identifier, region, orders, units and revenue.
         """
         revenue = func.sum(col(OrderItem.line_total)).label("revenue")
-        query: Select[Any] = (
+        query: Select[*tuple[Any, ...]] = (
             select(
                 col(Customer.external_identifier).label("customer_identifier"),
                 col(Region.name).label("region"),
@@ -225,7 +227,7 @@ class AnalyticsRepository:
             Rows of region, orders, customers, units and revenue.
         """
         revenue = func.sum(col(OrderItem.line_total)).label("revenue")
-        query: Select[Any] = (
+        query: Select[*tuple[Any, ...]] = (
             select(
                 col(Region.name).label("region"),
                 func.count(func.distinct(col(Order.id))).label("orders"),
@@ -344,7 +346,7 @@ class AnalyticsRepository:
             Rows of stock code, description, units and value returned.
         """
         returned_value = func.sum(col(ProductReturn.amount)).label("returned_value")
-        query: Select[Any] = (
+        query: Select[*tuple[Any, ...]] = (
             select(
                 col(Product.stock_code).label("stock_code"),
                 col(Product.description).label("description"),

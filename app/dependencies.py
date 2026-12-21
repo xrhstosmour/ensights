@@ -8,12 +8,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from typing import Annotated
+from typing import NoReturn
 from uuid import UUID
 
 from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Query
 from fastapi import Request
+from fastapi import WebSocket
 from fastapi import WebSocketException
 from fastapi import status
 from fastapi.security import OAuth2PasswordBearer
@@ -25,12 +27,14 @@ from app.core import SYSTEM_TENANT_ID
 from app.core.logging import get_logger
 from app.core.rate_limit import check_api_key_rate_limit
 from app.core.rate_limit import check_user_rate_limit
+from app.core.second_factor import lacks_required_second_factor
 from app.core.security import decode_token
 from app.core.security import is_token_blacklisted
 from app.core.tenant import set_current_tenant_id
 from app.core.tenant import system_context
 from app.core.ws_ticket import consume_ws_ticket
 from app.database import get_async_session
+from app.database import session_scope
 from app.models.api_key import APIKey
 from app.models.user import User
 from app.models.user import UserRole
@@ -43,7 +47,15 @@ if TYPE_CHECKING:
 logger = get_logger("deps")
 
 # OAuth2 scheme for JWT Bearer tokens.
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+# The description is what the docs page shows in its Authorize dialog, which
+# otherwise asks for a client ID and secret that this API never reads.
+oauth2_scheme = OAuth2PasswordBearer(
+    tokenUrl="/api/v1/auth/login",
+    description=(
+        "Sign in with your email as the username, and your password. "
+        "Leave `client_id` and `client_secret` empty, they are not used."
+    ),
+)
 
 # Type aliases for dependency injection.
 # `scope="function"` ends the session (commit + close) before the response is
@@ -183,6 +195,32 @@ async def get_current_user(
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
+async def get_auth_time(token: AccessTokenDependency) -> int | None:
+    """Read when the person last signed in from the access token.
+
+    Args:
+        token: JWT access token.
+
+    Returns:
+        The `auth_time` claim in epoch seconds, `None` when the token has
+        none or cannot be decoded. `CurrentUser` rejects a bad token
+        itself, this only reads the claim.
+    """
+    try:
+        value = decode_token(token).get("auth_time")
+    except (InvalidTokenError, ExpiredSignatureError):
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+AuthTimeDependency = Annotated[int | None, Depends(get_auth_time)]
+
+
+SECOND_FACTOR_REQUIRED = "Turn on two-factor authentication for this account."
+
+
 async def get_current_superuser(current_user: CurrentUser) -> User:
     """Get the current user if they are a superuser.
 
@@ -193,12 +231,18 @@ async def get_current_superuser(current_user: CurrentUser) -> User:
         User if superuser
 
     Raises:
-        HTTPException: If user is not a superuser
+        HTTPException: If user is not a superuser, or is one without 2FA
+            outside `local`
     """
     if current_user.role != UserRole.SUPERUSER:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Not enough permissions",
+        )
+    if lacks_required_second_factor(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=SECOND_FACTOR_REQUIRED,
         )
     return current_user
 
@@ -206,8 +250,90 @@ async def get_current_superuser(current_user: CurrentUser) -> User:
 SuperuserUser = Annotated[User, Depends(get_current_superuser)]
 
 
+def is_platform_admin(user: User) -> bool:
+    """Whether a user may act on the whole deployment rather than a tenant.
+
+    A `SUPERUSER` is scoped to their own tenant. Only one whose own
+    `tenant_id` is exactly `SYSTEM_TENANT_ID` administers the platform:
+    deployment-wide feature flags, metrics and the `/admin` surface. A
+    `None` `tenant_id` is deliberately not coalesced, so it reads as "not a
+    platform admin" rather than being promoted to the system tenant.
+    """
+    return user.role == UserRole.SUPERUSER and user.tenant_id == SYSTEM_TENANT_ID
+
+
+def is_usable_platform_admin(user: User) -> bool:
+    """Whether a user may still hold a platform admin WebSocket.
+
+    The one rule for both the handshake and the later re-checks: the account
+    is active, still a platform admin, and its tenant is usable.
+    """
+    return user.is_active and is_platform_admin(user) and is_tenant_usable(user.tenant)
+
+
+async def get_platform_admin(current_user: SuperuserUser) -> User:
+    """Get the current user if they administer the whole platform.
+
+    Raises:
+        HTTPException: If the superuser belongs to any tenant but the system one.
+    """
+    if not is_platform_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not enough permissions",
+        )
+    return current_user
+
+
+PlatformAdminUser = Annotated[User, Depends(get_platform_admin)]
+
+
+async def load_user_for_websocket(user_id: UUID) -> User | None:
+    """Look a user up on a session of its own, closed before this returns.
+
+    A WebSocket handler holds the socket for minutes. Depending on
+    `SessionDependency` would hold a pool connection for all of them, so
+    the lookup opens a short session instead, and loads the tenant while
+    it is open, which is what the callers read afterwards.
+
+    Args:
+        user_id: The user to load.
+
+    Returns:
+        The user with its tenant loaded, or `None` if there is no such user.
+    """
+    async with session_scope() as session:
+        # Bootstrapping identity from a ticket's user ID: the tenant isn't
+        # known yet, that's what this lookup exists to establish.
+        with system_context():
+            user = await UserRepository(session).get(user_id)
+        if user is not None:
+            # Read now, the session is closed once this block ends.
+            _ = user.tenant
+    return user
+
+
+async def _refuse_websocket(websocket: WebSocket, reason: str) -> NoReturn:
+    """Accept the handshake, then end it with a 1008 close.
+
+    A `WebSocketException` raised before `accept` is answered by uvicorn with
+    an HTTP 403 and the close code is lost. Accepting first lets the client
+    see the 1008 and the reason. The raised exception is turned into the
+    close frame by the framework, so the close is sent exactly once.
+
+    Args:
+        websocket: The incoming, not yet accepted, connection
+        reason: Why the connection is refused
+
+    Raises:
+        WebSocketException: Always, with the policy-violation code
+    """
+    await websocket.accept()
+    raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
+
+
 async def get_current_user_ws(
-    session: SessionDependency,
+    websocket: WebSocket,
     ticket: Annotated[str | None, Query()] = None,
 ) -> User:
     """Authenticate a WebSocket connection from a single-use ticket.
@@ -217,11 +343,15 @@ async def get_current_user_ws(
     ``?token=`` query parameter would leak it into server/proxy access logs.
     Instead the client first mints a short-lived, single-use ticket via
     ``POST /auth/ws-ticket`` (see ``app.core.ws_ticket``) and passes that as
-    ``ticket`` here. Failures raise ``WebSocketException``, which FastAPI
-    turns into a policy-violation close before the connection is accepted.
+    ``ticket`` here. Failures go through `_refuse_websocket`, so the client
+    sees a real 1008 close.
+
+    The user is read on a short session of its own, see
+    `load_user_for_websocket`, so no pool connection is held while the
+    socket is open.
 
     Args:
-        session: Database session
+        websocket: The incoming, not yet accepted, connection
         ticket: Single-use ticket minted by ``POST /auth/ws-ticket``
 
     Returns:
@@ -232,41 +362,25 @@ async def get_current_user_ws(
             the user cannot be validated
     """
     if not ticket:
-        raise WebSocketException(
-            code=status.WS_1008_POLICY_VIOLATION,
-            reason="Missing authentication ticket",
-        )
+        await _refuse_websocket(websocket, "Missing authentication ticket")
 
-    user_id = await consume_ws_ticket(ticket)
-    if not user_id:
-        raise WebSocketException(
-            code=status.WS_1008_POLICY_VIOLATION,
-            reason="Invalid or expired ticket",
-        )
+    claim = await consume_ws_ticket(ticket)
+    if not claim:
+        await _refuse_websocket(websocket, "Invalid or expired ticket")
 
-    user_repository = UserRepository(session)
-    # Bootstrapping identity from the ticket's user ID: the tenant isn't
-    # known yet, that's what this lookup exists to establish.
-    with system_context():
-        user = await user_repository.get(UUID(user_id))
+    user = await load_user_for_websocket(UUID(claim.user_id))
 
     if not user:
-        raise WebSocketException(
-            code=status.WS_1008_POLICY_VIOLATION,
-            reason="User not found",
-        )
+        await _refuse_websocket(websocket, "User not found")
+
+    if user.token_version != claim.token_version:
+        await _refuse_websocket(websocket, "Session revoked")
 
     if not user.is_active:
-        raise WebSocketException(
-            code=status.WS_1008_POLICY_VIOLATION,
-            reason="User account is inactive",
-        )
+        await _refuse_websocket(websocket, "User account is inactive")
 
     if not is_tenant_usable(user.tenant):
-        raise WebSocketException(
-            code=status.WS_1008_POLICY_VIOLATION,
-            reason="Tenant account is inactive",
-        )
+        await _refuse_websocket(websocket, "Tenant account is inactive")
 
     # See get_current_user() for why this falls back rather than skipping.
     set_current_tenant_id(user.tenant_id or SYSTEM_TENANT_ID)
@@ -277,10 +391,13 @@ async def get_current_user_ws(
 CurrentUserWS = Annotated[User, Depends(get_current_user_ws)]
 
 
-async def get_current_superuser_ws(current_user: CurrentUserWS) -> User:
+async def get_current_superuser_ws(
+    websocket: WebSocket, current_user: CurrentUserWS
+) -> User:
     """Get the current WebSocket user if they are a superuser.
 
     Args:
+        websocket: The incoming, not yet accepted, connection
         current_user: Current authenticated WebSocket user
 
     Returns:
@@ -290,14 +407,32 @@ async def get_current_superuser_ws(current_user: CurrentUserWS) -> User:
         WebSocketException: If user is not a superuser
     """
     if current_user.role != UserRole.SUPERUSER:
-        raise WebSocketException(
-            code=status.WS_1008_POLICY_VIOLATION,
-            reason="Not enough permissions",
-        )
+        await _refuse_websocket(websocket, "Not enough permissions")
+    if lacks_required_second_factor(current_user):
+        await _refuse_websocket(websocket, SECOND_FACTOR_REQUIRED)
     return current_user
 
 
 SuperuserUserWS = Annotated[User, Depends(get_current_superuser_ws)]
+
+
+async def get_platform_admin_ws(
+    websocket: WebSocket, current_user: SuperuserUserWS
+) -> User:
+    """Get the current WebSocket user if they administer the whole platform.
+
+    See `is_usable_platform_admin`.
+
+    Args:
+        websocket: The incoming, not yet accepted, connection
+        current_user: Current authenticated superuser WebSocket user
+    """
+    if not is_usable_platform_admin(current_user):
+        await _refuse_websocket(websocket, "Not enough permissions")
+    return current_user
+
+
+PlatformAdminUserWS = Annotated[User, Depends(get_platform_admin_ws)]
 
 
 async def get_api_key_auth(

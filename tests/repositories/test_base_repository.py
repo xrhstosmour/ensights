@@ -176,6 +176,103 @@ class TestBaseRepository:
         assert names == {"alpha", "beta", "gamma"}
 
     @pytest.mark.anyio
+    async def test_list_filters_by_a_set_of_values(self, session: AsyncSession) -> None:
+        """list() should match any of a list of values rather than all of them.
+
+        Compared with `==` the list becomes `column = ARRAY[...]`, which
+        Postgres rejects outright, so this is the difference between the
+        filter working and the query failing to run at all.
+
+        Args:
+            session: Async database session fixture.
+
+        Returns:
+            None.
+        """
+        tenant = await self._create_tenant(session)
+        repo: BaseRepository[TestModel] = BaseRepository(session, TestModel)
+
+        with tenant_context(tenant.id):
+            alpha = await repo.create({"name": "alpha"})
+            beta = await repo.create({"name": "beta"})
+            await repo.create({"name": "gamma"})
+
+            records, total = await repo.list(filters={"id": [alpha.id, beta.id]})
+
+        assert total == 2
+        assert {r.name for r in records} == {"alpha", "beta"}
+
+    @pytest.mark.anyio
+    async def test_list_excludes_a_set_of_values(self, session: AsyncSession) -> None:
+        """A `__not` suffix should invert the set match into `NOT IN`.
+
+        Excluding a handful of rows, for example accounts somebody has
+        blocked, otherwise means bypassing the filter mapping entirely.
+
+        Args:
+            session: Async database session fixture.
+
+        Returns:
+            None.
+        """
+        tenant = await self._create_tenant(session)
+        repo: BaseRepository[TestModel] = BaseRepository(session, TestModel)
+
+        with tenant_context(tenant.id):
+            alpha = await repo.create({"name": "alpha"})
+            beta = await repo.create({"name": "beta"})
+            await repo.create({"name": "gamma"})
+
+            records, total = await repo.list(filters={"id__not": [alpha.id, beta.id]})
+
+        assert total == 1
+        assert records[0].name == "gamma"
+
+    @pytest.mark.anyio
+    async def test_list_excludes_a_single_value(self, session: AsyncSession) -> None:
+        """The same suffix on a single value should give `!=`.
+
+        Args:
+            session: Async database session fixture.
+
+        Returns:
+            None.
+        """
+        tenant = await self._create_tenant(session)
+        repo: BaseRepository[TestModel] = BaseRepository(session, TestModel)
+
+        with tenant_context(tenant.id):
+            await repo.create({"name": "alpha"})
+            await repo.create({"name": "beta"})
+
+            records, total = await repo.list(filters={"name__not": "alpha"})
+
+        assert total == 1
+        assert records[0].name == "beta"
+
+    @pytest.mark.anyio
+    async def test_list_filters_a_string_whole(self, session: AsyncSession) -> None:
+        """list() should not read a string as a set of its characters.
+
+        Args:
+            session: Async database session fixture.
+
+        Returns:
+            None.
+        """
+        tenant = await self._create_tenant(session)
+        repo: BaseRepository[TestModel] = BaseRepository(session, TestModel)
+
+        with tenant_context(tenant.id):
+            await repo.create({"name": "alpha"})
+            await repo.create({"name": "a"})
+
+            records, total = await repo.list(filters={"name": "alpha"})
+
+        assert total == 1
+        assert records[0].name == "alpha"
+
+    @pytest.mark.anyio
     async def test_list_with_pagination(self, session: AsyncSession) -> None:
         """list() should respect skip and limit parameters.
 
@@ -351,6 +448,33 @@ class TestBaseRepository:
         assert total == 1
         assert len(records) == 1
         assert records[0].name == "record-b"
+
+    @pytest.mark.anyio
+    async def test_other_tenant_cannot_get_update_or_delete(
+        self, session: AsyncSession
+    ) -> None:
+        """A record id from another tenant reads as missing and stays untouched.
+
+        `update` and `delete` fetch through `get`, so the tenant filter there is
+        the only thing between one tenant and another tenant's rows.
+        """
+        tenant_a = await self._create_tenant(session, slug="tenant-owner")
+        tenant_b = await self._create_tenant(session, slug="tenant-intruder")
+        repo: BaseRepository[TestModel] = BaseRepository(session, TestModel)
+
+        with tenant_context(tenant_a.id):
+            created = await repo.create({"name": "owned-by-a"})
+
+        with tenant_context(tenant_b.id):
+            assert await repo.get(created.id) is None
+            assert await repo.update(created.id, {"name": "taken-over"}) is None
+            assert await repo.delete(created.id, hard=True) is False
+
+        with tenant_context(tenant_a.id):
+            untouched = await repo.get(created.id)
+
+        assert untouched is not None
+        assert untouched.name == "owned-by-a"
 
     @pytest.mark.anyio
     async def test_get_raises_without_tenant_context(

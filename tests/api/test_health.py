@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport
 from httpx import AsyncClient
 
+from app.core import SYSTEM_TENANT_ID
+from app.core.probes import PROBE_PATHS
+from app.core.settings import settings
 from app.main import app
 from app.models.user import User
 from app.models.user import UserRole
@@ -33,6 +36,13 @@ async def async_client() -> Generator[AsyncClient, Any]:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
+
+
+@pytest.mark.parametrize("path", sorted(PROBE_PATHS))
+def test_every_probe_path_is_a_route_of_the_app(client: TestClient, path: str) -> None:
+    """Sentry and the rate limit skip only the listed probe paths, so a probe
+    renamed in its route alone would be traced and rate limited."""
+    assert client.get(path).status_code not in (404, 405)
 
 
 def test_liveness_check(client) -> None:
@@ -91,6 +101,7 @@ async def test_metrics_endpoint_returns_stats_for_superuser(
         email="admin-metrics@example.com",
         hashed_password="hash",
         role=UserRole.SUPERUSER,
+        tenant_id=SYSTEM_TENANT_ID,
         is_active=True,
     )
     session.add(admin)
@@ -124,6 +135,7 @@ async def test_metrics_reports_configured_redis_max_connections(
         email="admin-metrics-max-conn@example.com",
         hashed_password="hash",
         role=UserRole.SUPERUSER,
+        tenant_id=SYSTEM_TENANT_ID,
         is_active=True,
     )
     session.add(admin)
@@ -150,6 +162,20 @@ def test_health_returns_healthy_status_when_dependencies_available(client) -> No
         assert "version" in data
         assert "database" in data
         assert "cache" in data
+
+
+def test_health_reports_the_release_it_was_built_from(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The commit the image was built from, not a hand-kept number."""
+    monkeypatch.setattr(settings, "RELEASE", "abc1234")
+
+    response = client.get("/api/v1/health")
+
+    # A failed dependency degrades the body rather than the status, so the
+    # version is there either way.
+    assert response.status_code == 200
+    assert response.json()["version"] == "abc1234"
 
 
 def test_readiness_check_returns_ready(client) -> None:
@@ -204,6 +230,7 @@ async def test_workers_endpoint_returns_stats_for_superuser(
         email="admin-workers@example.com",
         hashed_password="hash",
         role=UserRole.SUPERUSER,
+        tenant_id=SYSTEM_TENANT_ID,
         is_active=True,
     )
     session.add(admin)
@@ -253,6 +280,7 @@ async def test_workers_endpoint_reports_503_when_no_worker_replies(
         email="admin-workers-silent@example.com",
         hashed_password="hash",
         role=UserRole.SUPERUSER,
+        tenant_id=SYSTEM_TENANT_ID,
         is_active=True,
     )
     session.add(admin)
@@ -281,6 +309,7 @@ async def test_workers_endpoint_reports_503_when_the_broker_is_unreachable(
         email="admin-workers-broken@example.com",
         hashed_password="hash",
         role=UserRole.SUPERUSER,
+        tenant_id=SYSTEM_TENANT_ID,
         is_active=True,
     )
     session.add(admin)
@@ -319,6 +348,7 @@ async def test_workers_endpoint_does_not_block_the_event_loop(
         email="admin-workers-loop@example.com",
         hashed_password="hash",
         role=UserRole.SUPERUSER,
+        tenant_id=SYSTEM_TENANT_ID,
         is_active=True,
     )
     session.add(admin)

@@ -61,7 +61,9 @@ class MarketBasketService:
         """
         self.session = session
 
-    def _scope(self, query: Select[Any], *models: Any) -> Select[Any]:  # noqa: ANN401
+    def _scope(
+        self, query: Select[*tuple[Any, ...]], *models: Any
+    ) -> Select[*tuple[Any, ...]]:  # noqa: ANN401
         """Restrict a query to the current tenant and to live rows.
 
         Args:
@@ -106,7 +108,7 @@ class MarketBasketService:
         Returns:
             One list of stock codes per qualifying order.
         """
-        query: Select[Any] = (
+        query: Select[*tuple[Any, ...]] = (
             select(
                 col(OrderItem.order_id).label("order_id"),
                 col(Product.stock_code).label("stock_code"),
@@ -252,7 +254,7 @@ class MarketBasketService:
         if not codes:
             return {}
 
-        query: Select[Any] = select(
+        query: Select[*tuple[Any, ...]] = select(
             col(Product.stock_code), col(Product.description)
         ).where(col(Product.stock_code).in_(codes))
         query = self._scope(query, Product)
@@ -278,7 +280,9 @@ class MarketBasketService:
         Returns:
             Rule rows ordered by lift, strongest first.
         """
-        latest: Select[Any] = select(func.max(col(AssociationRule.computed_at)))
+        latest: Select[*tuple[Any, ...]] = select(
+            func.max(col(AssociationRule.computed_at))
+        )
         latest = self._scope(latest, AssociationRule)
         latest_result = await self.session.execute(latest)
         computed_at = latest_result.scalar()
@@ -286,7 +290,7 @@ class MarketBasketService:
         if computed_at is None:
             return []
 
-        query: Select[Any] = (
+        query: Select[*tuple[Any, ...]] = (
             select(AssociationRule)
             .where(col(AssociationRule.computed_at) == computed_at)
             .where(col(AssociationRule.lift) >= minimum_lift)

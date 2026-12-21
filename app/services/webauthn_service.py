@@ -13,8 +13,10 @@ from datetime import UTC
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
+from typing import cast
 from uuid import UUID
 
+from sqlalchemy import delete
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from webauthn import generate_authentication_options
@@ -76,7 +78,9 @@ def _decoy_credentials(email: str) -> list[PublicKeyCredentialDescriptor]:
     Returns:
         A single descriptor whose ID is an HMAC of the address.
     """
-    digest = crypto.hash_for_search(f"webauthn-decoy:{email}")
+    # Lowercase, as the lookup of a real account is, so that two spellings of
+    # an unknown address do not return different decoys.
+    digest = crypto.hash_for_search(f"webauthn-decoy:{email.lower()}")
     return [PublicKeyCredentialDescriptor(id=sha256(digest.encode()).digest())]
 
 
@@ -126,8 +130,9 @@ class WebAuthnService:
         self, user: User, credential: dict, device_name: str = "Passkey"
     ) -> WebAuthnCredential:
         redis = await get_redis()
-        challenge_b64 = await redis.getdel(
-            f"{_WEBAUTHN_CHALLENGE_PREFIX}:register:{user.id}"
+        challenge_b64 = cast(
+            str | None,
+            await redis.getdel(f"{_WEBAUTHN_CHALLENGE_PREFIX}:register:{user.id}"),
         )
         if not challenge_b64:
             raise WebAuthnError("Registration challenge expired or invalid.")
@@ -139,7 +144,7 @@ class WebAuthnService:
             credential=reg_cred,
             expected_challenge=expected_challenge,
             expected_rp_id=settings.WEBAUTHN_RP_ID,
-            expected_origin=settings.FRONTEND_HOST,
+            expected_origin=settings.webauthn_origins,
             require_user_verification=True,
         )
 
@@ -262,8 +267,9 @@ class WebAuthnService:
             challenge_session_key if challenge_session_key else str(stored_cred.user_id)
         )
         redis = await get_redis()
-        challenge_b64 = await redis.getdel(
-            f"{_WEBAUTHN_CHALLENGE_PREFIX}:auth:{lookup_key}"
+        challenge_b64 = cast(
+            str | None,
+            await redis.getdel(f"{_WEBAUTHN_CHALLENGE_PREFIX}:auth:{lookup_key}"),
         )
         if not challenge_b64:
             raise WebAuthnError("Authentication challenge expired or invalid.")
@@ -275,7 +281,7 @@ class WebAuthnService:
             credential=auth_cred,
             expected_challenge=expected_challenge,
             expected_rp_id=settings.WEBAUTHN_RP_ID,
-            expected_origin=settings.FRONTEND_HOST,
+            expected_origin=settings.webauthn_origins,
             credential_public_key=credential_public_key,
             credential_current_sign_count=stored_cred.sign_count,
             require_user_verification=True,
@@ -307,6 +313,19 @@ class WebAuthnService:
         return user
 
     # --- Helpers ---
+
+    async def delete_for_user(self, user_id: UUID) -> None:
+        """Hard-delete every passkey a user has registered.
+
+        Args:
+            user_id: Owner of the passkeys.
+        """
+        await self.session.execute(
+            delete(WebAuthnCredential).where(
+                WebAuthnCredential.user_id == user_id  # type: ignore[arg-type]
+            )
+        )
+        await self.session.flush()
 
     async def _get_user_credentials(self, user_id: UUID) -> list[WebAuthnCredential]:
         result = await self.session.execute(

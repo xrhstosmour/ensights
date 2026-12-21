@@ -7,12 +7,15 @@ This module provides the TwoFactorAuthService for managing TOTP-based
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 from datetime import UTC
 from datetime import datetime
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import delete
+from sqlalchemy import func
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import and_
@@ -22,6 +25,7 @@ from app.core.cache import get_redis
 from app.core.encryption import decrypt
 from app.core.encryption import encrypt
 from app.core.logging import get_logger
+from app.core.rate_limit import fixed_window_count
 from app.core.security import build_totp_provisioning_uri
 from app.core.security import generate_password_hash
 from app.core.security import generate_recovery_codes
@@ -36,6 +40,10 @@ from app.models.user import User
 from app.repositories.user_repository import UserRepository
 
 logger = get_logger("service.two_factor")
+
+# How long a renewed set of recovery codes waits for the user to confirm
+# they saved it before it is dropped and the old set stays in force.
+_PENDING_CODES_TTL_SECONDS = 900
 
 
 class TwoFactorError(Exception):
@@ -84,6 +92,30 @@ class TwoFactorAlreadyEnabledError(TwoFactorError):
     """2FA is already enabled for this user."""
 
     pass
+
+
+class InvalidProofPasswordError(TwoFactorError):
+    """The password offered as fresh proof is wrong."""
+
+    pass
+
+
+class ProofPasswordRateLimitError(TwoFactorRateLimitError):
+    """Too many wrong passwords offered as fresh proof."""
+
+    pass
+
+
+async def _count_attempt(key: str) -> int:
+    """Count one attempt in the `TOTP_RATE_LIMIT_WINDOW` second window.
+
+    The window starts at the first attempt and attempts cannot extend it.
+    Refreshing the TTL on every attempt, over-limit ones included, let anyone
+    who knew an account's password keep that account's own second factor
+    locked for as long as they kept trying.
+    """
+    count, _ = await fixed_window_count(key, settings.TOTP_RATE_LIMIT_WINDOW)
+    return count
 
 
 class TwoFactorAuthService:
@@ -350,6 +382,51 @@ class TwoFactorAuthService:
 
         raise InvalidTOTPError("Invalid recovery code.")
 
+    async def unused_recovery_code_count(self, user_id: UUID) -> int:
+        """How many of a user's recovery codes are still unused.
+
+        Told to whoever just signed in with one, so they know how close
+        they are to running out and can make new ones in time.
+        """
+        query = select(func.count()).where(
+            and_(
+                TotpRecoveryCode.user_id == user_id,  # type: ignore[arg-type]
+                TotpRecoveryCode.used_at.is_(None),  # type: ignore[union-attr]
+            )
+        )
+        return int((await self.session.execute(query)).scalar_one())
+
+    async def recovery_code_count(self, user_id: UUID) -> int:
+        """How many recovery codes the user's current set has, used or not.
+
+        The other half of "7 of 10", so a client never has to assume the
+        size of a set.
+        """
+        query = select(func.count()).where(
+            TotpRecoveryCode.user_id == user_id  # type: ignore[arg-type]
+        )
+        return int((await self.session.execute(query)).scalar_one())
+
+    async def clear_enrollment(self, user_id: UUID) -> None:
+        """Drop a user's TOTP secret and recovery codes without a code.
+
+        For when the account was taken back from someone who may have set
+        the factor up. The caller supplies the tenant context, as
+        `UserRepository.update` needs one.
+
+        Args:
+            user_id: User whose second factor is removed.
+        """
+        await self.user_repository.update(
+            user_id,
+            {
+                "is_2fa_enabled": False,
+                "totp_secret_encrypted": None,
+                "totp_confirmed_at": None,
+            },
+        )
+        await self._delete_all_recovery_codes(user_id)
+
     # Management
 
     async def disable(self, user: User, totp_code: str) -> None:
@@ -443,6 +520,148 @@ class TwoFactorAuthService:
         logger.info("totp_recovery_codes_regenerated", user_id=str(user.id))
         return new_codes
 
+    async def begin_recovery_code_renewal(
+        self,
+        user: User,
+        password: str,
+    ) -> list[str]:
+        """Mint a new set of recovery codes, held back until confirmed.
+
+        Asks for the password rather than an authenticator code, so someone
+        who lost the phone but is still signed in elsewhere can renew. The
+        old set keeps working until confirm_recovery_code_renewal(), so
+        abandoning the flow halfway never leaves the account with no codes.
+
+        Args:
+            user: The user renewing their recovery codes.
+            password: The account password, to confirm intent.
+
+        Returns:
+            The new plaintext recovery codes (shown only once).
+
+        Raises:
+            TwoFactorNotEnabledError: If 2FA is not active.
+            TwoFactorRateLimitError: If rate limit exceeded.
+            InvalidTOTPError: If the password is wrong.
+        """
+        if not user.is_2fa_enabled:
+            raise TwoFactorNotEnabledError("2FA is not enabled for this user.")
+
+        await self._check_totp_rate_limit(user.id)
+
+        if not await asyncio.to_thread(verify_password, password, user.hashed_password):
+            raise InvalidTOTPError("Password is incorrect.")
+
+        new_codes = generate_recovery_codes(settings.TOTP_RECOVERY_CODE_COUNT)
+        code_hashes = await asyncio.gather(
+            *(asyncio.to_thread(generate_password_hash, code) for code in new_codes)
+        )
+        redis = await get_redis()
+        await redis.setex(
+            f"2fa:pending-codes:{user.id}",
+            _PENDING_CODES_TTL_SECONDS,
+            json.dumps(code_hashes),
+        )
+        await self._reset_totp_rate_limit(user.id)
+
+        logger.info("totp_recovery_codes_renewal_started", user_id=str(user.id))
+        return new_codes
+
+    async def confirm_recovery_code_renewal(self, user: User) -> None:
+        """Swap the pending recovery codes in and retire the old set.
+
+        Args:
+            user: The user who saved their new codes.
+
+        Raises:
+            TwoFactorError: If no renewal is waiting, or it expired.
+        """
+        redis = await get_redis()
+        pending = await redis.getdel(f"2fa:pending-codes:{user.id}")
+        if not pending:
+            raise TwoFactorError("No new recovery codes are waiting.")
+
+        await self._store_recovery_code_hashes(user.id, json.loads(pending))
+
+        logger.info("totp_recovery_codes_renewed", user_id=str(user.id))
+
+    # Step-up proof
+
+    async def verify_proof_code(self, user: User, totp_code: str) -> None:
+        """Check an authenticator code given as fresh proof of the owner.
+
+        Shares the attempt limit and replay guard of every other TOTP
+        check, so a stolen session cannot guess codes here for free.
+
+        Args:
+            user: The signed-in user being asked to prove themselves.
+            totp_code: 6-digit TOTP code from the authenticator app.
+
+        Raises:
+            TwoFactorRateLimitError: If rate limit exceeded.
+            InvalidTOTPError: If the code is malformed, wrong or replayed.
+            TwoFactorError: If the account has no readable TOTP secret.
+        """
+        await self._check_totp_rate_limit(user.id)
+
+        totp_code = _validate_totp_code(totp_code)
+
+        if not user.totp_secret_encrypted:
+            raise TwoFactorError("User has no TOTP secret.")
+
+        try:
+            secret = decrypt(user.totp_secret_encrypted)
+        except Exception as e:
+            raise TwoFactorError("TOTP secret corrupted, please re-enroll") from e
+
+        if not verify_totp(secret, totp_code):
+            raise InvalidTOTPError("Invalid TOTP code.")
+
+        await self._prevent_replay(user.id, totp_code)
+        await self._reset_totp_rate_limit(user.id)
+
+    async def verify_proof_password(self, user: User, password: str) -> None:
+        """Check the account password given as fresh proof of the owner.
+
+        Has an attempt counter of its own, so somebody holding a session
+        and guessing passwords cannot use up the owner's TOTP attempts and
+        lock them out of confirming an enrollment.
+
+        Args:
+            user: The signed-in user being asked to prove themselves.
+            password: The account password.
+
+        Raises:
+            ProofPasswordRateLimitError: If rate limit exceeded.
+            InvalidProofPasswordError: If the password is wrong.
+        """
+        await self._check_password_proof_limit(user.id)
+
+        if not await asyncio.to_thread(verify_password, password, user.hashed_password):
+            raise InvalidProofPasswordError("Password is incorrect.")
+
+        await self._reset_password_proof_limit(user.id)
+
+    async def _reset_password_proof_limit(self, user_id: UUID) -> None:
+        """Clear the password proof attempt counter."""
+        redis = await get_redis()
+        await redis.delete(f"password_proof_attempts:{user_id}")
+
+    async def _check_password_proof_limit(self, user_id: UUID) -> None:
+        """Rate-limit password proofs on a counter apart from the TOTP one.
+
+        Same window and attempt limit as `_check_totp_rate_limit`.
+
+        Raises:
+            ProofPasswordRateLimitError: If the limit is exceeded.
+        """
+        count = await _count_attempt(f"password_proof_attempts:{user_id}")
+        if count > settings.TOTP_MAX_ATTEMPTS:
+            logger.warning("password_proof_rate_limit_exceeded", user_id=str(user_id))
+            raise ProofPasswordRateLimitError(
+                "Too many password attempts. Try again in a few minutes."
+            )
+
     # Private helpers
 
     async def _consume_challenge(self, challenge_token: str) -> User:
@@ -454,7 +673,9 @@ class TwoFactorAuthService:
             InvalidTOTPError: If challenge is expired or invalid.
         """
         redis = await get_redis()
-        user_id_str = await redis.getdel(f"2fa:challenge:{challenge_token}")
+        user_id_str = cast(
+            str | None, await redis.getdel(f"2fa:challenge:{challenge_token}")
+        )
 
         if not user_id_str:
             raise InvalidTOTPError("Challenge token expired or invalid.")
@@ -480,12 +701,7 @@ class TwoFactorAuthService:
         Raises:
             TwoFactorRateLimitError: If the limit is exceeded.
         """
-        redis = await get_redis()
-        key = f"totp_attempts:{user_id}"
-        count = await redis.incr(key)
-        # Always refresh TTL to avoid race condition between INCR and EXPIRE.
-        # Calling EXPIRE unconditionally is idempotent and safe.
-        await redis.expire(key, settings.TOTP_RATE_LIMIT_WINDOW)
+        count = await _count_attempt(f"totp_attempts:{user_id}")
         if count > settings.TOTP_MAX_ATTEMPTS:
             logger.warning("totp_rate_limit_exceeded", user_id=str(user_id))
             raise TwoFactorRateLimitError(
@@ -535,18 +751,33 @@ class TwoFactorAuthService:
             user_id: User whose codes to replace.
             plaintext_codes: New plaintext codes to hash and store.
         """
+        # Hash all codes concurrently off the event loop instead of
+        # sequentially, bcrypt is ~100-250ms per call, so hashing 10 codes
+        # one at a time would block the loop for 1-2.5s. Done before the
+        # nested transaction opens, so it is not held open for the hashing.
+        code_hashes = await asyncio.gather(
+            *(
+                asyncio.to_thread(generate_password_hash, code)
+                for code in plaintext_codes
+            )
+        )
+        await self._store_recovery_code_hashes(user_id, list(code_hashes))
+
+    async def _store_recovery_code_hashes(
+        self,
+        user_id: UUID,
+        code_hashes: list[str],
+    ) -> None:
+        """Delete all existing recovery codes and insert these hashed ones.
+
+        Wrapped in a savepoint so the delete-and-insert is atomic.
+
+        Args:
+            user_id: User whose codes to replace.
+            code_hashes: Hashes of the new codes.
+        """
         async with self.session.begin_nested():
             await self._delete_all_recovery_codes(user_id)
-            # Hash all codes concurrently off the event loop instead of
-            # sequentially, bcrypt is ~100-250ms per call, so hashing 10
-            # codes one at a time would block the loop for 1-2.5s while
-            # this nested transaction is open.
-            code_hashes = await asyncio.gather(
-                *(
-                    asyncio.to_thread(generate_password_hash, code)
-                    for code in plaintext_codes
-                )
-            )
             for code_hash in code_hashes:
                 new_code = TotpRecoveryCode(user_id=user_id, code_hash=code_hash)
                 self.session.add(new_code)

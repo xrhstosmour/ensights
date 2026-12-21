@@ -89,9 +89,40 @@ def rename_event_key(
     """
     if "event" in event_dict:
         event_dict["message"] = event_dict.pop("event")
-    elif "_record" in event_dict:
-        event_dict["message"] = event_dict.pop("_record").get("msg", "")
     return event_dict
+
+
+# Marks a line `structlog` already rendered. Sentry reads the line from the
+# record, and scrubs and groups it as the rendered JSON string, so the record
+# keeps that string instead of the event dict `structlog`'s own formatter needs.
+# Sentry copies no record attribute that starts with an underscore.
+RENDERED_BY_STRUCTLOG = "_rendered_by_structlog"
+
+
+def hand_to_standard_logging(
+    logger: WrappedLogger, method_name: str, line: str | EventDict
+) -> tuple[tuple[str | EventDict], dict[str, dict[str, bool]]]:
+    """Pass the rendered line to standard logging, marked as rendered.
+
+    Args:
+        logger: The logging logger instance
+        method_name: Name of the log method being called
+        line: The line the renderer before it returned
+
+    Returns:
+        The positional and keyword arguments of the standard library log call
+    """
+    return (line,), {"extra": {RENDERED_BY_STRUCTLOG: True}}
+
+
+class LibraryLineFormatter(structlog.stdlib.ProcessorFormatter):
+    """Render a line Celery or another library logs as the app's lines are."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Print a line `structlog` rendered as it is, render any other line."""
+        if getattr(record, RENDERED_BY_STRUCTLOG, False):
+            return record.getMessage()
+        return super().format(record)
 
 
 def setup_logging(log_level: str = "INFO") -> None:
@@ -123,26 +154,21 @@ def setup_logging(log_level: str = "INFO") -> None:
         structlog.processors.UnicodeDecoder(),
     ]
 
+    renderers: list[Processor]
     if is_production:
         # Production: JSON output for log aggregation systems.
-        shared_processors.extend(
-            [
-                rename_event_key,
-                structlog.processors.format_exc_info,
-                structlog.processors.JSONRenderer(),
-            ]
-        )
+        renderers = [
+            rename_event_key,
+            structlog.processors.format_exc_info,
+            structlog.processors.JSONRenderer(),
+        ]
     else:
         # Development: Pretty console output.
-        shared_processors.extend(
-            [
-                structlog.dev.ConsoleRenderer(colors=True),
-            ]
-        )
+        renderers = [structlog.dev.ConsoleRenderer(colors=True)]
 
     # Configure structlog.
     structlog.configure(
-        processors=shared_processors,
+        processors=[*shared_processors, *renderers, hand_to_standard_logging],
         wrapper_class=structlog.stdlib.BoundLogger,
         context_class=dict,
         logger_factory=structlog.stdlib.LoggerFactory(),
@@ -151,17 +177,29 @@ def setup_logging(log_level: str = "INFO") -> None:
 
     # Validate and normalize log level.
     valid_levels = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
-    if log_level.upper() not in valid_levels:
-        logging.warning("Invalid LOG_LEVEL '%s', defaulting to INFO", log_level)
-        log_level = "INFO"
-    level = getattr(logging, log_level.upper())
+    level_name = log_level.upper()
+    if level_name not in valid_levels:
+        level_name = "INFO"
+    level = getattr(logging, level_name)
 
     # Configure standard library logging.
-    logging.basicConfig(
-        format="%(message)s",
-        stream=sys.stdout,
-        level=level,
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(
+        LibraryLineFormatter(
+            foreign_pre_chain=shared_processors,
+            processors=[
+                structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                *renderers,
+            ],
+        )
     )
+    logging.basicConfig(handlers=[handler], level=level)
+    # Warn only now: a `logging.warning()` before `basicConfig()` installs
+    # the default stderr handler, and `basicConfig()` then adds none.
+    if level_name != log_level.upper():
+        logging.getLogger(__name__).warning(
+            "Invalid LOG_LEVEL '%s', defaulting to INFO", log_level
+        )
 
     # Reduce noise from third-party libraries.
     for logger_name in [

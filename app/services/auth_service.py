@@ -7,7 +7,6 @@ user authentication, registration, and token management.
 from __future__ import annotations
 
 import asyncio
-import secrets
 from datetime import UTC
 from datetime import datetime
 from typing import Any
@@ -18,7 +17,10 @@ from jwt import InvalidTokenError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import SYSTEM_TENANT_ID
+from app.core.encryption import crypto
 from app.core.logging import get_logger
+from app.core.rate_limit import clear_login_attempts
+from app.core.rate_limit import count_login_attempt
 from app.core.security import DUMMY_PASSWORD_HASH
 from app.core.security import TokenRateLimitError
 from app.core.security import blacklist_token
@@ -27,19 +29,26 @@ from app.core.security import create_access_token
 from app.core.security import create_refresh_token
 from app.core.security import decode_token
 from app.core.security import generate_password_hash
+from app.core.security import generate_unusable_password_hash
 from app.core.security import is_token_blacklisted
+from app.core.security import purge_user_tokens
 from app.core.security import verify_password
 from app.core.settings import settings
 from app.core.tenant import system_context
 from app.models.audit_log import AuditAction
+from app.models.consent_record import MINIMUM_AGE_KIND
 from app.models.user import User
 from app.models.user import UserRole
+from app.repositories.api_key_repository import APIKeyRepository
 from app.repositories.audit_repository import AuditLogRepository
+from app.repositories.consent_record_repository import ConsentRecordRepository
 from app.repositories.oauth_account_repository import OAuthAccountRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import LoginResponse
 from app.schemas.auth import RegisterRequest
 from app.schemas.auth import TokenResponse
+from app.services.two_factor_service import TwoFactorAuthService
+from app.services.webauthn_service import WebAuthnService
 
 logger = get_logger("service.auth")
 
@@ -56,8 +65,33 @@ class InvalidCredentialsError(AuthenticationError):
     pass
 
 
+class LoginThrottledError(AuthenticationError):
+    """Too many failed logins for this account in the current window."""
+
+    def __init__(self, retry_after: int) -> None:
+        """Keep how long the caller should wait.
+
+        Args:
+            retry_after: Seconds until the account accepts attempts again
+        """
+        super().__init__("Too many failed login attempts. Try again later.")
+        self.retry_after = retry_after
+
+
 class EmailAlreadyExistsError(AuthenticationError):
     """Email is already registered."""
+
+    pass
+
+
+class UsernameAlreadyExistsError(AuthenticationError):
+    """The requested handle is taken."""
+
+    pass
+
+
+class MinimumAgeNotConfirmedError(AuthenticationError):
+    """Registration did not confirm the person is at least `MINIMUM_AGE`."""
 
     pass
 
@@ -70,6 +104,12 @@ class UserNotFoundError(AuthenticationError):
 
 class UserInactiveError(AuthenticationError):
     """User account is inactive."""
+
+    pass
+
+
+class OAuthProviderUnavailableError(AuthenticationError):
+    """Social sign-in is not configured, or the provider cannot be reached."""
 
     pass
 
@@ -152,6 +192,12 @@ class AuthService:
     ) -> None:
         """Hash a new password and invalidate all outstanding tokens.
 
+        Sessions are invalidated through `token_version`, and the reset,
+        magic link and verification links mailed earlier are revoked, so
+        none of them outlives the credential it was issued against. An email
+        change still waiting for its link is dropped too, since a reset is
+        how the owner takes back an account somebody else asked to move.
+
         Args:
             user: User whose password is being changed.
             new_password: New plain-text password.
@@ -162,8 +208,10 @@ class AuthService:
             {
                 "hashed_password": hashed,
                 "token_version": User.token_version + 1,
+                "pending_email": None,
             },
         )
+        await purge_user_tokens(user.id)
 
     async def _send_token_email(
         self,
@@ -173,6 +221,7 @@ class AuthService:
         subject: str,
         template_name: str,
         url_field_name: str = "url",
+        recipient: str | None = None,
     ) -> None:
         """Queue a single-use token email (verification, reset, magic link).
 
@@ -188,11 +237,15 @@ class AuthService:
             template_name: Email template file name (e.g. "verification.html").
             url_field_name: Template context key for the generated URL
                 (e.g. "verification_url", "reset_url", "login_url").
+            recipient: Address to mail instead of the account's own. An email
+                change mails the address it is moving to, and nothing of the
+                current one goes along.
         """
         from app.tasks.email import send_template_email_task
 
         token = await token_factory
         url = f"{settings.FRONTEND_HOST}{url_path}?token={token}"
+        to_email = recipient or user.email
 
         # NOTE: send_template_email_task.delay() is a Celery sync call.
         # Celery tasks are designed to be dispatched synchronously with .delay()
@@ -200,13 +253,13 @@ class AuthService:
         # the task is serialized and handed off to the broker, not executed inline.
         try:
             send_template_email_task.delay(
-                to_email=user.email,
+                to_email=to_email,
                 subject=subject,
                 template_name=template_name,
                 context={
-                    "name": user.full_name or user.email,
+                    "name": user.full_name or to_email,
                     url_field_name: url,
-                    "project": settings.PROJECT_NAME,
+                    "project": settings.PRODUCT_NAME,
                 },
             )
         except Exception:
@@ -232,12 +285,27 @@ class AuthService:
 
         Raises:
             EmailAlreadyExistsError: If email is taken
+            UsernameAlreadyExistsError: If the requested handle is taken
         """
         self._validate_password_strength(data.password)
+
+        # Refused before anything is looked up, so a child's address is
+        # never so much as compared against the table.
+        if settings.MINIMUM_AGE and not data.is_minimum_age_confirmed:
+            message = (
+                f"You need to be at least {settings.MINIMUM_AGE} years old to sign "
+                "up, send `is_minimum_age_confirmed` as true to confirm it"
+            )
+            raise MinimumAgeNotConfirmedError(message)
 
         # Check if email exists.
         if await self.user_repository.email_exists(data.email):
             raise EmailAlreadyExistsError("Email already registered")
+
+        # Claim the handle before creating anything, so a taken one fails
+        # the request rather than leaving an account with no handle behind.
+        if data.username and await self.user_repository.get_by_username(data.username):
+            raise UsernameAlreadyExistsError("That username is taken")
 
         # Create user.
         password_hash = await asyncio.to_thread(generate_password_hash, data.password)
@@ -247,7 +315,16 @@ class AuthService:
             full_name=data.full_name,
             tenant_id=tenant_id,
             role=UserRole.USER,
+            username=data.username,
         )
+
+        if settings.MINIMUM_AGE:
+            await ConsentRecordRepository(self.session).record(
+                user.id,
+                MINIMUM_AGE_KIND,
+                is_granted=True,
+                document_version=str(settings.MINIMUM_AGE),
+            )
 
         logger.info("user_registered", user_id=str(user.id))
 
@@ -258,6 +335,7 @@ class AuthService:
         email: str,
         password: str,
         tenant_id: UUID | None = None,
+        client_host: str | None = None,
     ) -> User:
         """Authenticate user with email and password.
 
@@ -265,6 +343,8 @@ class AuthService:
             email: User's email
             password: Plain text password
             tenant_id: Tenant context
+            client_host: Address the attempt comes from, for the per-account
+                attempt limit
 
         Returns:
             Authenticated User
@@ -272,7 +352,14 @@ class AuthService:
         Raises:
             InvalidCredentialsError: If credentials are invalid
             UserInactiveError: If user is deactivated
+            LoginThrottledError: If the account has had too many recent attempts
         """
+        # Counted before any password work, so a throttled guess costs nothing
+        # and parallel guesses cannot all slip in ahead of the counter.
+        retry_after = await count_login_attempt(email, client_host)
+        if retry_after:
+            raise LoginThrottledError(retry_after)
+
         # Get user by email.
         user = await self.user_repository.get_by_email(email)
 
@@ -324,6 +411,8 @@ class AuthService:
             await self.session.commit()
             raise UserInactiveError("User account is inactive")
 
+        await clear_login_attempts(email, client_host)
+
         # Log successful login.
         await self.audit_repository.log_user_action_safe(
             action=AuditAction.LOGIN,
@@ -336,15 +425,32 @@ class AuthService:
 
         return user
 
-    def create_tokens(self, user: User) -> TokenResponse:
+    def create_tokens(
+        self, user: User, refreshed_from: dict[str, Any] | None = None
+    ) -> TokenResponse:
         """Create access and refresh tokens for user.
+
+        Both tokens carry `auth_time`, when the person last proved who they
+        are. A sign in stamps it with now, a refresh passes the payload it
+        exchanged and keeps that value as it was, so refreshing never makes
+        a session look freshly signed in. A refresh token minted before the
+        claim existed carries none, and its descendants carry none.
 
         Args:
             user: Authenticated user
+            refreshed_from: Decoded payload of the refresh token being
+                exchanged, `None` for a sign in.
 
         Returns:
             TokenResponse with access and refresh tokens
         """
+        auth_time = (
+            int(datetime.now(UTC).timestamp())
+            if refreshed_from is None
+            else refreshed_from.get("auth_time")
+        )
+        auth_time_claim = {} if auth_time is None else {"auth_time": auth_time}
+
         # Access token.
         access_token = create_access_token(
             subject=str(user.id),
@@ -353,13 +459,17 @@ class AuthService:
                 "tenant_id": str(user.tenant_id) if user.tenant_id else None,
                 "role": user.role.value,
                 "token_version": user.token_version,
+                **auth_time_claim,
             },
         )
 
         # Refresh token.
         refresh_token = create_refresh_token(
             subject=str(user.id),
-            additional_claims={"token_version": user.token_version},
+            additional_claims={
+                "token_version": user.token_version,
+                **auth_time_claim,
+            },
         )
 
         return TokenResponse(
@@ -461,7 +571,7 @@ class AuthService:
             if not await self._claim_payload_token(payload):
                 raise AuthenticationError("Refresh token has been revoked")
 
-            return self.create_tokens(user)
+            return self.create_tokens(user, refreshed_from=payload)
 
         except (
             InvalidTokenError,
@@ -550,46 +660,83 @@ class AuthService:
 
         logger.info("password_changed", user_id=str(user.id))
 
-    async def verify_user(self, user_id: UUID) -> None:
-        """Mark user as verified.
+    async def verify_user(self, user_id: UUID, email_hash: str) -> None:
+        """Mark user as verified, or move them to the address they asked for.
+
+        The link proves the address it was mailed to, so it only counts
+        while that is still the account's address or the one it is moving
+        to. A pending address becomes the account's only here: until then a
+        sign in that proves it through a provider finds no account to take
+        over. Once moved, links mailed to the old address are revoked.
 
         Args:
             user_id: User to verify.
+            email_hash: Search hash of the address the token was issued for.
 
         Raises:
             UserNotFoundError: If the user no longer exists.
+            AuthenticationError: If the token is for neither address, or
+                another account took the pending one in the meantime, which
+                leaves the change waiting.
         """
+        moved = False
         # Bootstrapping identity from a verification token: the tenant
         # isn't known yet, that's what this lookup establishes.
         with system_context():
-            user = await self.user_repository.set_verified(user_id)
-        if not user:
-            raise UserNotFoundError(f"User {user_id!s} not found.")
-        logger.info("user_verified", user_id=str(user_id))
+            user = await self.user_repository.get(user_id)
+            if not user:
+                raise UserNotFoundError(f"User {user_id!s} not found.")
+            pending = user.pending_email
+            if pending and email_hash in crypto.hash_candidates_for_search(pending):
+                holder = await self.user_repository.get_by_email(pending)
+                if holder and holder.id != user.id:
+                    raise AuthenticationError("Pending email is taken.")
+                await self.user_repository.update(
+                    user_id,
+                    {"email": pending, "pending_email": None, "is_verified": True},
+                )
+                moved = True
+            elif email_hash in crypto.hash_candidates_for_search(user.email):
+                await self.user_repository.set_verified(user_id)
+            else:
+                raise AuthenticationError("Verification token is for another email.")
+        if moved:
+            await purge_user_tokens(user_id)
+        logger.info("user_verified", user_id=str(user_id), email_changed=moved)
 
     async def send_verification_email(self, user: User) -> None:
         """Queue an email verification message for the given user.
 
         Generates a single-use Redis-backed token, builds the
         verification URL, and dispatches a Celery email task.
-        The token expires after 24 hours.
-
-        NOTE: Sending verification emails is rate-limited by the
-        general user rate limiter. Projects may want to add an
-        additional cooldown window (e.g. 60s) between sends.
+        The token expires after 24 hours. With an email change waiting, the
+        link goes to the new address instead and completes the change.
 
         Args:
             user: User whose email address should be verified.
+
+        Raises:
+            TokenRateLimitError: If a link went out to this user in the last
+                minute, which the API answers with a 429.
         """
         from app.core.security import create_email_verification_token
 
+        if user.pending_email:
+            address = user.pending_email
+            subject = f"Confirm your new email, {settings.PRODUCT_NAME}"
+            template_name = "email_change.html"
+        else:
+            address = user.email
+            subject = f"Verify your email, {settings.PRODUCT_NAME}"
+            template_name = "verification.html"
         await self._send_token_email(
             user=user,
-            token_factory=create_email_verification_token(user.id),
+            token_factory=create_email_verification_token(user.id, address),
             url_path="/auth/verify-email",
-            subject=f"Verify your email, {settings.PROJECT_NAME}",
-            template_name="verification.html",
+            subject=subject,
+            template_name=template_name,
             url_field_name="verification_url",
+            recipient=address,
         )
         logger.info("verification_email_queued", user_id=str(user.id))
 
@@ -622,7 +769,7 @@ class AuthService:
                 user=user,
                 token_factory=create_password_reset_token(user.id),
                 url_path="/auth/reset-password",
-                subject=f"Reset your password, {settings.PROJECT_NAME}",
+                subject=f"Reset your password, {settings.PRODUCT_NAME}",
                 template_name="password_reset.html",
                 url_field_name="reset_url",
             )
@@ -636,8 +783,10 @@ class AuthService:
         """Reset a user's password using a valid reset token.
 
         Validates and consumes the single-use token, then updates
-        the hashed password and increments `token_version` to
-        invalidate all outstanding JWT tokens.
+        the hashed password, increments `token_version` to invalidate
+        all outstanding JWT tokens, and removes the account's passkeys and API
+        keys. The TOTP factor and recovery codes stay: the reset link comes
+        from the mailbox, which must not be enough to skip the second factor.
 
         Args:
             token: Opaque reset token from the password reset email.
@@ -648,6 +797,10 @@ class AuthService:
             UserNotFoundError: If the token's user no longer exists.
         """
         from app.core.security import verify_password_reset_token
+
+        # Checked before the token is consumed, a weak password must not
+        # burn the only link the person has.
+        self._validate_password_strength(new_password)
 
         user_id = await verify_password_reset_token(token)
         if not user_id:
@@ -661,8 +814,12 @@ class AuthService:
             if not user:
                 raise UserNotFoundError("User not found.")
 
-            self._validate_password_strength(new_password)
             await self._update_password_and_invalidate(user, new_password)
+
+            # Whoever held the account may have added a passkey or an API
+            # key, and neither ends with the password. The second factor is
+            # kept, whoever resets from the mailbox must still pass it.
+            await self._clear_account_access(user.id, second_factor=False)
 
         logger.info("password_reset", user_id=str(user.id))
 
@@ -783,54 +940,409 @@ class AuthService:
         if not google_id or not email:
             raise AuthenticationError("Invalid Google userinfo response")
 
+        return await self._login_with_oauth_identity(
+            OAuthProvider.GOOGLE, google_id, email, full_name
+        )
+
+    async def _login_with_oauth_identity(
+        self,
+        provider: str,
+        provider_user_id: str,
+        email: str | None,
+        full_name: str | None,
+    ) -> LoginResponse:
+        """Find or create the account behind a verified provider identity.
+
+        The provider has already proven the identity, this only maps it
+        to a local account: the linked one, else the one with the same
+        email, linked on the way, else a new verified one.
+
+        Args:
+            provider: `OAuthProvider` value of the identity.
+            provider_user_id: The provider's stable subject ID.
+            email: Verified email from the provider, `None` when it sent
+                none, which only works for an identity already linked.
+            full_name: Display name for a new account, if the provider
+                gave one.
+
+        Returns:
+            LoginResponse with tokens, or a 2FA challenge if the account
+            has 2FA enabled.
+
+        Raises:
+            AuthenticationError: If the identity is unlinked and has no
+                email to link or register with.
+            UserInactiveError: If the account is inactive.
+        """
         # Find existing linked account by provider subject ID.
         oauth_account = await self.oauth_account_repository.get_by_provider(
-            OAuthProvider.GOOGLE, google_id
+            provider, provider_user_id
         )
 
         if oauth_account:
             user: User | None = oauth_account.user
+        elif not email:
+            raise AuthenticationError(f"No email in the {provider} identity.")
         else:
             user = await self.user_repository.get_by_email(email)
             if user:
-                # Link Google to an existing password-based account.
+                # The provider proved the address, the password account may
+                # not have. Whoever registered it could be someone else.
+                if not user.is_verified:
+                    await self._neutralize_unverified_account(user)
+
+                # Link the provider to an existing password-based account.
                 await self.oauth_account_repository.create_link(
                     user_id=user.id,
-                    provider=OAuthProvider.GOOGLE,
-                    provider_user_id=google_id,
+                    provider=provider,
+                    provider_user_id=provider_user_id,
                     provider_email=email,
                     tenant_id=user.tenant_id,
                 )
-                logger.info("google_account_linked", user_id=str(user.id))
+                logger.info(f"{provider}_account_linked", user_id=str(user.id))
             else:
-                # Register a new account for first-time Google login.
+                # Register a new account for a first-time provider login.
                 # NOTE: OAuth users are created without a tenant_id.
                 # Projects requiring multi-tenancy should assign a tenant
                 # during OAuth registration (e.g. via invitation or subdomain).
-                placeholder_hash = await asyncio.to_thread(
-                    generate_password_hash, secrets.token_urlsafe(32)
-                )
                 user = await self.user_repository.create_user(
                     email=email,
-                    password_hash=placeholder_hash,
+                    password_hash=generate_unusable_password_hash(),
                     full_name=full_name,
                     role=UserRole.USER,
                     is_verified=True,
                 )
                 await self.oauth_account_repository.create_link(
                     user_id=user.id,
-                    provider=OAuthProvider.GOOGLE,
-                    provider_user_id=google_id,
+                    provider=provider,
+                    provider_user_id=provider_user_id,
                     provider_email=email,
                     tenant_id=user.tenant_id,
                 )
-                logger.info("google_user_created", user_id=str(user.id))
+                logger.info(f"{provider}_user_created", user_id=str(user.id))
 
         if not user or not user.is_active:
             raise UserInactiveError("User account is inactive.")
 
-        logger.info("google_login_success", user_id=str(user.id))
+        logger.info(f"{provider}_login_success", user_id=str(user.id))
         return await self.issue_login_response(user)
+
+    async def _neutralize_unverified_account(self, user: User) -> None:
+        """Cut off whoever registered an account before its email was proven.
+
+        `register` hands out tokens for an unverified account, so a stranger
+        can claim an address before its owner shows up. When the owner then
+        signs in with a provider that has proven the address, the account is
+        theirs from that moment: the password is replaced by one nobody can
+        match, every session and mailed link is revoked, any email change
+        the stranger left waiting is dropped, and the address is marked
+        verified.
+
+        Args:
+            user: The unverified account a provider identity is linking to.
+        """
+        # A provider sign in has no tenant yet, the update needs one.
+        with system_context():
+            await self.user_repository.update(
+                user.id,
+                {
+                    "hashed_password": generate_unusable_password_hash(),
+                    "token_version": User.token_version + 1,
+                    "is_verified": True,
+                    "pending_email": None,
+                },
+            )
+            await self._clear_account_access(user.id)
+        await purge_user_tokens(user.id)
+        logger.info("unverified_account_neutralized", user_id=str(user.id))
+
+    async def _clear_account_access(
+        self, user_id: UUID, *, second_factor: bool = True
+    ) -> None:
+        """Remove every credential besides the password someone may have added.
+
+        Passkeys, the TOTP secret with its recovery codes, and API keys all
+        sign in without the password or outlive a `token_version` bump, so
+        taking an account back means removing them too. Runs in the caller's
+        transaction and tenant context.
+
+        Args:
+            user_id: The account being taken back.
+            second_factor: Whether to remove the TOTP secret and recovery
+                codes too. Keep them when the account's owner may well have
+                set them up, since removing them would let whoever reaches
+                the mailbox skip the second factor.
+        """
+        await WebAuthnService(self.session).delete_for_user(user_id)
+        if second_factor:
+            await TwoFactorAuthService(self.session).clear_enrollment(user_id)
+        await APIKeyRepository(self.session).revoke_all_for_user(user_id)
+
+    async def apple_native_login(
+        self,
+        identity_token: str,
+        nonce: str,
+        full_name: str | None = None,
+        authorization_code: str | None = None,
+    ) -> LoginResponse:
+        """Authenticate or register a user from a native Sign in with Apple.
+
+        The app runs the system sheet itself and sends the identity token
+        Apple gave it, which alone proves the identity. The authorization
+        code that came with it, when sent and a key is configured, is
+        exchanged for the refresh token account deletion revokes. A failed
+        exchange is logged and does not stop the sign in.
+
+        Args:
+            identity_token: The identity token from the system sheet.
+            nonce: The raw nonce whose SHA-256 the app sent to Apple.
+            full_name: The name Apple handed the app, only ever on the
+                first authorization, so it is only used for a new account.
+            authorization_code: The code from the system sheet, if sent.
+
+        Returns:
+            LoginResponse with tokens, or a 2FA challenge if the account
+            has 2FA enabled.
+
+        Raises:
+            OAuthProviderUnavailableError: If `APPLE_BUNDLE_ID` is unset or
+                Apple's keys cannot be fetched.
+            AuthenticationError: If the token does not verify.
+            UserInactiveError: If the account is inactive.
+        """
+        if not settings.APPLE_BUNDLE_ID:
+            raise OAuthProviderUnavailableError("Sign in with Apple is not configured.")
+
+        claims = await self._verify_apple_identity_token(
+            identity_token, settings.APPLE_BUNDLE_ID, nonce
+        )
+        refresh_token = None
+        if authorization_code and settings.APPLE_PRIVATE_KEY:
+            refresh_token = await self._apple_native_refresh_token(
+                authorization_code, claims["sub"]
+            )
+        return await self._login_with_apple_claims(
+            claims, full_name, refresh_token, settings.APPLE_BUNDLE_ID
+        )
+
+    async def _apple_native_refresh_token(
+        self, authorization_code: str, subject: str
+    ) -> str | None:
+        """Exchange an app's authorization code for its refresh token.
+
+        Only a token for the same Apple account as the verified identity
+        token is kept, so nobody can attach another person's authorization
+        to their account, and have it revoked with theirs.
+
+        Returns:
+            The refresh token, or `None` if the exchange failed or named
+            another account.
+        """
+        try:
+            body = await self._exchange_apple_code(
+                authorization_code, settings.APPLE_BUNDLE_ID
+            )
+            claims = await self._verify_apple_identity_token(
+                body.get("id_token") or "", settings.APPLE_BUNDLE_ID
+            )
+        except (AuthenticationError, OAuthProviderUnavailableError) as exc:
+            logger.warning("apple_native_code_exchange_failed", reason=str(exc))
+            return None
+        if claims.get("sub") != subject:
+            logger.warning("apple_native_code_for_another_account")
+            return None
+        refresh_token: str | None = body.get("refresh_token")
+        return refresh_token
+
+    async def get_apple_auth_url(self, redirect_uri: str) -> str:
+        """Build the Sign in with Apple authorization URL for the web flow.
+
+        Apple only sends the name and email to a `form_post` callback,
+        so `redirect_uri` has to accept a form POST and hand the code and
+        state on to `POST /auth/apple/callback`.
+
+        Args:
+            redirect_uri: URL Apple posts the result to, registered on the
+                Services ID.
+
+        Returns:
+            Full Apple authorization URL with state embedded.
+
+        Raises:
+            OAuthProviderUnavailableError: If the web flow is not configured.
+        """
+        from urllib.parse import urlencode
+
+        from app.core.security import create_apple_oauth_state
+
+        if not settings.APPLE_CLIENT_ID or not settings.APPLE_PRIVATE_KEY:
+            raise OAuthProviderUnavailableError("Sign in with Apple is not configured.")
+
+        state = await create_apple_oauth_state(redirect_uri)
+        parameters = {
+            "client_id": settings.APPLE_CLIENT_ID,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "response_mode": "form_post",
+            "scope": "name email",
+            "state": state,
+        }
+        return f"https://appleid.apple.com/auth/authorize?{urlencode(parameters)}"
+
+    async def apple_login(
+        self,
+        code: str,
+        state: str,
+        redirect_uri: str,
+        full_name: str | None = None,
+    ) -> LoginResponse:
+        """Authenticate or register a user via the Apple web flow.
+
+        Validates the CSRF state, exchanges the code with a signed client
+        secret, verifies the identity token Apple returns, then finds or
+        creates the account as `google_login` does.
+
+        Args:
+            code: Authorization code Apple posted to the callback.
+            state: CSRF state token from the authorization URL.
+            redirect_uri: Must exactly match the authorization request.
+            full_name: The name Apple posted, first authorization only.
+
+        Returns:
+            LoginResponse with tokens, or a 2FA challenge if the account
+            has 2FA enabled.
+
+        Raises:
+            OAuthProviderUnavailableError: If the web flow is not configured
+                or Apple cannot be reached.
+            AuthenticationError: If the state, code or token is invalid.
+            UserInactiveError: If the account is inactive.
+        """
+        from app.core.security import verify_apple_oauth_state
+
+        if not settings.APPLE_CLIENT_ID or not settings.APPLE_PRIVATE_KEY:
+            raise OAuthProviderUnavailableError("Sign in with Apple is not configured.")
+
+        expected_redirect_uri = await verify_apple_oauth_state(state)
+        if not expected_redirect_uri:
+            raise AuthenticationError("Invalid or expired OAuth state.")
+        if redirect_uri != expected_redirect_uri:
+            raise AuthenticationError("OAuth redirect URI mismatch.")
+
+        body = await self._exchange_apple_code(
+            code, settings.APPLE_CLIENT_ID, redirect_uri
+        )
+        identity_token = body.get("id_token")
+        if not identity_token:
+            raise AuthenticationError("No identity token in Apple response.")
+
+        claims = await self._verify_apple_identity_token(
+            identity_token, settings.APPLE_CLIENT_ID
+        )
+        return await self._login_with_apple_claims(
+            claims, full_name, body.get("refresh_token"), settings.APPLE_CLIENT_ID
+        )
+
+    async def _exchange_apple_code(
+        self, code: str, client_id: str, redirect_uri: str | None = None
+    ) -> dict[str, Any]:
+        """Exchange an Apple authorization code at Apple's token endpoint.
+
+        Args:
+            code: The authorization code.
+            client_id: The client the code was issued to, the Services ID
+                for the web flow, the bundle ID for the app.
+            redirect_uri: The web flow's redirect URI, which Apple checks,
+                `None` for a code from the app.
+
+        Returns:
+            Apple's response, with `id_token` and `refresh_token`.
+
+        Raises:
+            OAuthProviderUnavailableError: If Apple cannot be reached.
+            AuthenticationError: If Apple refuses the code.
+        """
+        import httpx
+
+        from app.core.security import APPLE_ISSUER
+        from app.core.security import create_apple_client_secret
+
+        data = {
+            "client_id": client_id,
+            "client_secret": create_apple_client_secret(client_id),
+            "code": code,
+            "grant_type": "authorization_code",
+        }
+        if redirect_uri:
+            data["redirect_uri"] = redirect_uri
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                token_response = await client.post(
+                    f"{APPLE_ISSUER}/auth/token", data=data
+                )
+        except httpx.HTTPError as exc:
+            logger.warning("apple_token_exchange_unreachable", error=str(exc))
+            raise OAuthProviderUnavailableError("Apple cannot be reached.") from exc
+
+        if token_response.status_code != 200:
+            logger.warning(
+                "apple_token_exchange_failed",
+                status=token_response.status_code,
+            )
+            raise AuthenticationError("Apple token exchange failed.")
+        body: dict[str, Any] = token_response.json()
+        return body
+
+    async def _verify_apple_identity_token(
+        self, identity_token: str, audience: str, nonce: str | None = None
+    ) -> dict[str, Any]:
+        """Verify an Apple identity token, mapping failures to service errors."""
+        import httpx
+
+        from app.core.security import verify_apple_identity_token
+
+        try:
+            return await verify_apple_identity_token(identity_token, audience, nonce)
+        except httpx.HTTPError as exc:
+            logger.warning("apple_keys_unreachable", error=str(exc))
+            raise OAuthProviderUnavailableError("Apple cannot be reached.") from exc
+        except InvalidTokenError as exc:
+            logger.info("apple_identity_token_rejected", reason=str(exc))
+            raise AuthenticationError("Invalid Apple identity token.") from exc
+
+    async def _login_with_apple_claims(
+        self,
+        claims: dict[str, Any],
+        full_name: str | None,
+        refresh_token: str | None = None,
+        client_id: str | None = None,
+    ) -> LoginResponse:
+        """Sign in the account behind verified Apple identity token claims.
+
+        A refresh token, when there is one, replaces the one kept on the
+        link, the newest authorization being the one to revoke.
+        """
+        from app.models.oauth_account import OAuthProvider
+
+        email: str | None = claims.get("email")
+        # Apple sends the flag as a boolean or as the string "true".
+        if email and str(claims.get("email_verified")).lower() != "true":
+            raise AuthenticationError("Apple account email is not verified.")
+
+        response = await self._login_with_oauth_identity(
+            OAuthProvider.APPLE, claims["sub"], email, full_name
+        )
+        if refresh_token:
+            account = await self.oauth_account_repository.get_by_provider(
+                OAuthProvider.APPLE, claims["sub"]
+            )
+            if account:
+                # Set on the loaded row, the repository's `update` wants a
+                # tenant context a sign in does not have yet.
+                account.refresh_token = refresh_token
+                account.refresh_token_client_id = client_id
+                await self.session.flush()
+        return response
 
     async def send_magic_link(self, email: str) -> None:
         """Queue a passwordless login link email if the account exists.
@@ -854,7 +1366,7 @@ class AuthService:
                 user=user,
                 token_factory=create_magic_link_token(user.id),
                 url_path="/auth/magic-link",
-                subject=f"Sign in to {settings.PROJECT_NAME}",
+                subject=f"Sign in to {settings.PRODUCT_NAME}",
                 template_name="magic_link.html",
                 url_field_name="login_url",
             )

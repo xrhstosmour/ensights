@@ -12,11 +12,13 @@ from uuid import UUID
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import and_
+from sqlmodel import col
 from sqlmodel import func
 from sqlmodel import select
 
 from app.core.encryption import crypto
 from app.core.logging import get_logger
+from app.core.normalization import normalize_name
 from app.models.user import User
 from app.models.user import UserRole
 from app.repositories.base import BaseRepository
@@ -59,12 +61,45 @@ class UserRepository(SearchMixin, BaseRepository[User]):
         query = select(User).where(
             and_(
                 User.email_hash.in_(  # type: ignore[arg-type,attr-defined]
-                    crypto.hash_candidates_for_search(email)
+                    crypto.hash_candidates_for_email(email)
                 ),
                 User.deleted_at.is_(None),  # type: ignore[union-attr]
             )
         )
-        result = await self.session.execute(query)
+        # An address registered twice in different cases, before emails were
+        # hashed without regard to case, matches both rows. The older one is
+        # the account, a 500 is no answer to either person's login.
+        result = await self.session.execute(
+            query.order_by(col(User.created_at)).limit(1)
+        )
+        return result.scalars().first()
+
+    async def get_by_username(self, username: str) -> User | None:
+        """Get a user by their handle.
+
+        Compared on the normalised form rather than the stored one, so a
+        handle cannot be claimed twice in two spellings that differ only
+        in case or accents, and a search that folds accents resolves.
+
+        Deliberately not tenant filtered, for the same reason
+        `get_by_email` is not: the uniqueness constraint on `username` is
+        global, so the check that a handle is free has to be global too.
+        It also runs during registration, which is unauthenticated and
+        therefore has no tenant context to filter by.
+
+        Args:
+            username: The handle to look up, in any spelling.
+
+        Returns:
+            User instance or None if not found.
+        """
+        query = select(User).where(
+            and_(
+                User.username_normalized == normalize_name(username),
+                User.deleted_at.is_(None),  # type: ignore[union-attr]
+            )
+        )
+        result = await self.session.execute(query.limit(1))
         return result.scalar_one_or_none()
 
     async def email_exists(self, email: str) -> bool:
@@ -89,7 +124,7 @@ class UserRepository(SearchMixin, BaseRepository[User]):
             .where(
                 and_(
                     User.email_hash.in_(  # type: ignore[arg-type,attr-defined]
-                        crypto.hash_candidates_for_search(email)
+                        crypto.hash_candidates_for_email(email)
                     ),
                     User.deleted_at.is_(None),  # type: ignore[union-attr]
                 )
@@ -142,6 +177,7 @@ class UserRepository(SearchMixin, BaseRepository[User]):
         tenant_id: UUID | None = None,
         role: UserRole = UserRole.USER,
         is_verified: bool = False,
+        username: str | None = None,
     ) -> User:
         """Create a new user with password.
 
@@ -152,6 +188,7 @@ class UserRepository(SearchMixin, BaseRepository[User]):
             tenant_id: Optional tenant ID.
             role: User role for access control.
             is_verified: Whether email is pre-verified (e.g. OAuth accounts).
+            username: Optional handle, stored alongside its normalised form.
 
         Returns:
             Created User instance.
@@ -165,6 +202,8 @@ class UserRepository(SearchMixin, BaseRepository[User]):
                 "role": role,
                 "is_active": True,
                 "is_verified": is_verified,
+                "username": username.strip() if username else None,
+                "username_normalized": normalize_name(username) if username else None,
             }
         )
 

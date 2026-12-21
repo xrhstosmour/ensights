@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 from uuid import UUID
 
+import PIL.Image
 import pytest
 
 from app.core import SYSTEM_TENANT_ID
 from app.core.settings import settings
 from app.models.file import File
 from app.services.file_service import FileService
+from app.services.file_service import FileTooLargeError
 from app.services.file_service import FileTypeMismatchError
 
 PNG_MAGIC_BYTES = b"\x89PNG\r\n\x1a\n" + b"rest of a fake png"
@@ -33,6 +37,7 @@ def service(mock_session: MagicMock) -> FileService:
     repo = AsyncMock()
     repo.get_by_content_hash = AsyncMock()
     repo.get_owned = AsyncMock()
+    repo.get_many = AsyncMock()
     repo.increment_reference_count = AsyncMock()
     repo.create_or_increment = AsyncMock()
     repo.decrement_reference_count = AsyncMock()
@@ -235,6 +240,77 @@ class TestUpload:
         mock_task.delay.assert_called_once_with(file_id=str(new_record.id))
 
     @pytest.mark.asyncio
+    async def test_stores_and_hashes_a_photo_without_its_location(
+        self, service: FileService
+    ) -> None:
+        """The stored bytes carry no GPS, and dedup keys on those bytes."""
+        exif = PIL.Image.Exif()
+        exif[0x8825] = {1: "N", 2: (37.0, 58.0, 0.0)}
+        output = io.BytesIO()
+        PIL.Image.new("RGB", (4, 4), "red").save(output, format="JPEG", exif=exif)
+        user = make_user()
+        mock_file = MagicMock()
+        mock_file.filename = "photo.jpg"
+        mock_file.content_type = "image/jpeg"
+        mock_file.read = AsyncMock(side_effect=[output.getvalue(), b""])
+        service.file_repository.get_by_content_hash = AsyncMock(return_value=None)
+        service.file_repository.create_or_increment = AsyncMock(
+            return_value=(MagicMock(), False)
+        )
+
+        with patch("app.services.file_service.upload_file") as mock_upload:
+            mock_upload.return_value = ("uploads/abc123", "abc123")
+            await service.upload(mock_file, user)
+
+        stored = mock_upload.call_args.kwargs["content"]
+        record = service.file_repository.create_or_increment.call_args.args[0]
+        assert dict(PIL.Image.open(io.BytesIO(stored)).getexif()) == {}
+        assert record["content_hash"] == hashlib.sha256(stored).hexdigest()
+        assert record["size"] == len(stored)
+
+    @pytest.mark.asyncio
+    async def test_refuses_an_image_with_too_many_pixels(
+        self, service: FileService
+    ) -> None:
+        user = make_user()
+        mock_file = MagicMock()
+        mock_file.filename = "photo.png"
+        mock_file.content_type = "image/png"
+        mock_file.read = AsyncMock(side_effect=[PNG_MAGIC_BYTES, b""])
+
+        with (
+            patch(
+                "app.services.file_service.strip_image_metadata",
+                side_effect=PIL.Image.DecompressionBombError("too large"),
+            ),
+            patch("app.services.file_service.upload_file") as mock_upload,
+            pytest.raises(FileTooLargeError),
+        ):
+            await service.upload(mock_file, user)
+
+        mock_upload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_refuses_an_image_it_cannot_read(self, service: FileService) -> None:
+        user = make_user()
+        mock_file = MagicMock()
+        mock_file.filename = "photo.png"
+        mock_file.content_type = "image/png"
+        mock_file.read = AsyncMock(side_effect=[PNG_MAGIC_BYTES, b""])
+
+        with (
+            patch(
+                "app.services.file_service.strip_image_metadata",
+                side_effect=OSError("image file is truncated"),
+            ),
+            patch("app.services.file_service.upload_file") as mock_upload,
+            pytest.raises(FileTypeMismatchError),
+        ):
+            await service.upload(mock_file, user)
+
+        mock_upload.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_skips_thumbnail_task_for_non_image(
         self, service: FileService
     ) -> None:
@@ -390,3 +466,108 @@ class TestDelete:
 
         mock_delete.assert_not_called()
         service.file_repository.delete.assert_not_awaited()
+
+
+class TestUrlsFor:
+    """Tests for urls_for()."""
+
+    @staticmethod
+    def _record(file_id: str, thumbnail: str | None) -> MagicMock:
+        """Build a stand-in file row with only the fields presigning reads.
+
+        Args:
+            file_id: UUID string for the row.
+            thumbnail: Thumbnail object key, or None when it has none.
+
+        Returns:
+            A mock file record.
+        """
+        record = MagicMock()
+        record.id = UUID(file_id)
+        record.bucket = "my-bucket"
+        record.object_key = f"uploads/{file_id}"
+        record.mimetype = "image/png"
+        record.filename = f"{file_id}.png"
+        record.thumbnail_object_key = thumbnail
+        return record
+
+    @pytest.mark.asyncio
+    async def test_resolves_files_it_does_not_own(self, service: FileService) -> None:
+        """Should presign a file without any ownership check.
+
+        This is the whole point of the method, so it is the first thing
+        pinned: nothing in the call names a user.
+        """
+        record = self._record("00000000-0000-0000-0000-0000000000aa", None)
+        service.file_repository.get_many = AsyncMock(return_value=[record])
+
+        with patch(
+            "app.services.file_service.get_download_url",
+            new=AsyncMock(return_value="https://example.test/signed"),
+        ):
+            urls = await service.urls_for([record.id])
+
+        assert urls[record.id].url == "https://example.test/signed"
+        assert urls[record.id].thumbnail_url is None
+
+    @pytest.mark.asyncio
+    async def test_includes_the_thumbnail_when_there_is_one(
+        self, service: FileService
+    ) -> None:
+        """Should carry the thumbnail URL for a file that has one."""
+        record = self._record(
+            "00000000-0000-0000-0000-0000000000bb", "thumbnails/bb.png"
+        )
+        service.file_repository.get_many = AsyncMock(return_value=[record])
+
+        with patch(
+            "app.services.file_service.get_download_url",
+            new=AsyncMock(side_effect=["https://example.test/full", "https://t/thumb"]),
+        ):
+            urls = await service.urls_for([record.id])
+
+        assert urls[record.id].url == "https://example.test/full"
+        assert urls[record.id].thumbnail_url == "https://t/thumb"
+
+    @pytest.mark.asyncio
+    async def test_loads_every_id_in_one_query(self, service: FileService) -> None:
+        """Should hit the repository once for the whole batch.
+
+        A query per file is the cost this method exists to avoid, so a
+        regression to one-at-a-time has to fail the suite.
+        """
+        records = [
+            self._record("00000000-0000-0000-0000-0000000000c1", None),
+            self._record("00000000-0000-0000-0000-0000000000c2", None),
+            self._record("00000000-0000-0000-0000-0000000000c3", None),
+        ]
+        service.file_repository.get_many = AsyncMock(return_value=records)
+
+        with patch(
+            "app.services.file_service.get_download_url",
+            new=AsyncMock(return_value="https://example.test/signed"),
+        ):
+            urls = await service.urls_for([record.id for record in records])
+
+        assert len(urls) == 3
+        service.file_repository.get_many.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_omits_ids_that_did_not_resolve(self, service: FileService) -> None:
+        """Should return no entry for a file that no longer exists.
+
+        The caller reads the mapping rather than assuming an entry per id,
+        so a reference to a deleted file renders as nothing instead of
+        breaking the whole response.
+        """
+        record = self._record("00000000-0000-0000-0000-0000000000dd", None)
+        missing = UUID("00000000-0000-0000-0000-0000000000ee")
+        service.file_repository.get_many = AsyncMock(return_value=[record])
+
+        with patch(
+            "app.services.file_service.get_download_url",
+            new=AsyncMock(return_value="https://example.test/signed"),
+        ):
+            urls = await service.urls_for([record.id, missing])
+
+        assert set(urls) == {record.id}

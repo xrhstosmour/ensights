@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import io
+from collections.abc import Generator
 from unittest.mock import ANY
 from unittest.mock import MagicMock
 from unittest.mock import patch
 from uuid import UUID
 
+import PIL.Image
 import pytest
 from botocore.exceptions import ClientError
+from botocore.signers import generate_presigned_url as boto_generate_presigned_url
 
 from app.core import SYSTEM_TENANT_ID
 from app.core.storage import _build_thumbnail
@@ -19,6 +23,7 @@ from app.core.storage import delete_object
 from app.core.storage import download_object
 from app.core.storage import get_download_url
 from app.core.storage import is_thumbnailable
+from app.core.storage import strip_image_metadata
 from app.core.storage import upload_file
 from app.core.storage import upload_object
 from app.core.tenant import tenant_context
@@ -40,8 +45,15 @@ def mock_s3_client() -> MagicMock:
         client.head_bucket = MagicMock()
         client.create_bucket = MagicMock()
         client.put_object = MagicMock()
+        # Specced against the real signer rather than a bare MagicMock,
+        # which accepts any keyword and so silently passed a call boto3
+        # itself rejects. `Parameters=` instead of `Params=` lived here
+        # undetected exactly that way. The function is attached to the
+        # client at runtime rather than declared on its class, so the
+        # spec comes from `botocore.signers`.
         client.generate_presigned_url = MagicMock(
-            return_value="https://presigned.url/test"
+            spec=boto_generate_presigned_url,
+            return_value="https://presigned.url/test",
         )
         mock.return_value = client
         yield client
@@ -161,8 +173,66 @@ class TestObjectKeyNamespacing:
         assert key == f"thumbnails/{self.SECOND_TENANT}/{self.FIRST_UPLOADER}/abc123"
 
 
+class _MemoryCache:
+    """Stands in for Redis, which unit tests deliberately do not have.
+
+    Only the two calls the signer makes, so the test is about whether the
+    URL is reused rather than about the cache implementation.
+    """
+
+    def __init__(self) -> None:
+        self.entries: dict[str, str] = {}
+
+    async def get(self, key: str) -> str | None:
+        return self.entries.get(key)
+
+    async def set(self, key: str, value: object, ttl: int | None = None) -> bool:
+        self.entries[key] = str(value)
+        return True
+
+
+@pytest.fixture
+def presigned_url_cache() -> Generator[_MemoryCache]:
+    """Give the signer somewhere to remember a URL between calls."""
+    cache = _MemoryCache()
+
+    async def _get_cache() -> _MemoryCache:
+        return cache
+
+    with patch("app.core.cache.get_cache", _get_cache):
+        yield cache
+
+
 class TestGetDownloadUrl:
     """Tests for get_download_url()."""
+
+    @pytest.mark.asyncio
+    async def test_the_same_object_is_signed_once(
+        self, mock_s3_client: MagicMock, presigned_url_cache: _MemoryCache
+    ) -> None:
+        """Two reads of one object have to hand out the same address.
+
+        The signature covers a timestamp, so signing twice produces two
+        URLs for the same bytes, and a client that caches images by URL
+        downloads them again every time a response embeds them.
+        """
+        first = await get_download_url(object_key="stable-key")
+        second = await get_download_url(object_key="stable-key")
+
+        assert first == second
+        assert mock_s3_client.generate_presigned_url.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_different_disposition_is_a_different_url(
+        self, mock_s3_client: MagicMock, presigned_url_cache: _MemoryCache
+    ) -> None:
+        """Or a browser would download a photo instead of showing it."""
+        await get_download_url(object_key="shared-key", mimetype="image/png")
+        await get_download_url(
+            object_key="shared-key", mimetype="text/html", filename="page.html"
+        )
+
+        assert mock_s3_client.generate_presigned_url.call_count == 2
 
     @pytest.mark.asyncio
     async def test_returns_presigned_url(self, mock_s3_client) -> None:
@@ -196,10 +266,26 @@ class TestGetDownloadUrl:
         )
 
         _, kwargs = mock_s3_client.generate_presigned_url.call_args
-        disposition = kwargs["Parameters"]["ResponseContentDisposition"]
+        disposition = kwargs["Params"]["ResponseContentDisposition"]
         assert disposition == (
             "attachment; filename=\"page.html\"; filename*=UTF-8''page.html"
         )
+
+    @pytest.mark.asyncio
+    async def test_control_characters_never_reach_the_disposition_header(
+        self, mock_s3_client: MagicMock
+    ) -> None:
+        """A CR or LF in a filename must not become a second header line."""
+        await get_download_url(
+            object_key="test-key",
+            mimetype="text/html",
+            filename="a\r\nX-Injected: 1\x00.html",
+        )
+
+        _, kwargs = mock_s3_client.generate_presigned_url.call_args
+        disposition = kwargs["Params"]["ResponseContentDisposition"]
+        assert not any(character in disposition for character in "\r\n\x00")
+        assert 'filename="aX-Injected: 1.html"' in disposition
 
     @pytest.mark.asyncio
     async def test_svg_forces_attachment_disposition(
@@ -217,7 +303,7 @@ class TestGetDownloadUrl:
         )
 
         _, kwargs = mock_s3_client.generate_presigned_url.call_args
-        assert "attachment" in kwargs["Parameters"]["ResponseContentDisposition"]
+        assert "attachment" in kwargs["Params"]["ResponseContentDisposition"]
 
     @pytest.mark.asyncio
     async def test_image_mimetype_does_not_force_attachment(
@@ -227,7 +313,17 @@ class TestGetDownloadUrl:
         await get_download_url(object_key="test-key", mimetype="image/png")
 
         _, kwargs = mock_s3_client.generate_presigned_url.call_args
-        assert "ResponseContentDisposition" not in kwargs["Parameters"]
+        assert "ResponseContentDisposition" not in kwargs["Params"]
+
+    @pytest.mark.asyncio
+    async def test_the_verified_mimetype_decides_the_served_type(
+        self, mock_s3_client: MagicMock
+    ) -> None:
+        """The stored object's own type cannot turn an image into HTML."""
+        await get_download_url(object_key="test-key", mimetype="image/png")
+
+        _, kwargs = mock_s3_client.generate_presigned_url.call_args
+        assert kwargs["Params"]["ResponseContentType"] == "image/png"
 
     @pytest.mark.asyncio
     async def test_no_mimetype_does_not_force_attachment(
@@ -237,7 +333,7 @@ class TestGetDownloadUrl:
         await get_download_url(object_key="test-key")
 
         _, kwargs = mock_s3_client.generate_presigned_url.call_args
-        assert "ResponseContentDisposition" not in kwargs["Parameters"]
+        assert "ResponseContentDisposition" not in kwargs["Params"]
 
     @pytest.mark.asyncio
     async def test_non_ascii_filename_is_encoded_not_mangled(
@@ -250,7 +346,7 @@ class TestGetDownloadUrl:
         )
 
         _, kwargs = mock_s3_client.generate_presigned_url.call_args
-        disposition = kwargs["Parameters"]["ResponseContentDisposition"]
+        disposition = kwargs["Params"]["ResponseContentDisposition"]
         assert "filename*=UTF-8''r%C3%A9sum%C3%A9.txt" in disposition
 
 
@@ -433,6 +529,58 @@ class TestBuildThumbnail:
             pytest.raises(PIL.Image.DecompressionBombWarning),
         ):
             _build_thumbnail(b"big-image-data", "image/png")
+
+
+def _photo(exif: PIL.Image.Exif | None = None, size: tuple[int, int] = (4, 2)) -> bytes:
+    """A small JPEG, with the given EXIF written into it."""
+    output = io.BytesIO()
+    image = PIL.Image.new("RGB", size, "red")
+    image.save(output, format="JPEG", exif=exif or PIL.Image.Exif())
+    return output.getvalue()
+
+
+def _located_exif() -> PIL.Image.Exif:
+    """EXIF the way a phone writes it: a location and a rotated sensor."""
+    exif = PIL.Image.Exif()
+    # Orientation 6, the sensor was turned a quarter clockwise.
+    exif[0x0112] = 6
+    # GPS IFD: north 37 degrees 58 minutes, east 23 degrees 43 minutes.
+    exif[0x8825] = {1: "N", 2: (37.0, 58.0, 0.0), 3: "E", 4: (23.0, 43.0, 0.0)}
+    return exif
+
+
+class TestStripImageMetadata:
+    """Tests for strip_image_metadata()."""
+
+    def test_drops_the_location_and_keeps_the_photo_upright(self) -> None:
+        stripped = PIL.Image.open(
+            io.BytesIO(strip_image_metadata(_photo(_located_exif())))
+        )
+
+        assert dict(stripped.getexif()) == {}
+        assert stripped.size == (2, 4)
+
+    def test_returns_a_photo_without_metadata_untouched(self) -> None:
+        photo = _photo()
+
+        assert strip_image_metadata(photo) is photo
+
+    def test_returns_content_it_cannot_read_untouched(self) -> None:
+        content = b"<svg xmlns='http://www.w3.org/2000/svg'/>"
+
+        assert strip_image_metadata(content) is content
+
+    def test_returns_an_image_whose_metadata_cannot_be_read_untouched(self) -> None:
+        content = b"\x89PNG\r\n\x1a\n" + b"cut short"
+
+        assert strip_image_metadata(content) is content
+
+    def test_refuses_a_located_photo_whose_pixels_are_cut_short(self) -> None:
+        photo = _photo(_located_exif(), size=(64, 64))
+        truncated = photo[: photo.index(b"\xff\xda") + 16]
+
+        with pytest.raises(OSError, match="truncated"):
+            strip_image_metadata(truncated)
 
 
 class TestUploadObject:

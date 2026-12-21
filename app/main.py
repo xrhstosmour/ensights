@@ -6,40 +6,48 @@ with all middleware, routers, and lifespan events.
 
 from __future__ import annotations
 
-import time
 from collections.abc import AsyncIterator
-from collections.abc import Awaitable
-from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from pathlib import Path
 
 import sentry_sdk
 from fastapi import FastAPI
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.responses import Response
+from fastapi.responses import RedirectResponse
 from fastapi.routing import APIRoute
-from sentry_sdk.types import Event
-from sentry_sdk.types import Hint
+from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
+from app.admin.network import AdminNetworkMiddleware
+from app.admin.router import router as admin_router
+from app.admin.session import NotSignedInError
+from app.api.body_limit import RequestBodyLimitMiddleware
+from app.api.client_version import ClientVersionMiddleware
+from app.api.global_rate_limit import GlobalRateLimitMiddleware
 from app.api.idempotency import IdempotencyMiddleware
+from app.api.middleware import DatabaseModeMiddleware
+from app.api.middleware import RequestLoggingMiddleware
+from app.api.middleware import TenantContextMiddleware
 from app.api.request_id import RequestIDMiddleware
 from app.api.v1.router import router as api_v1_router
 from app.api.v1.websocket import start_broadcast_relay
 from app.api.v1.websocket import stop_broadcast_relay
+from app.api.well_known import router as well_known_router
 from app.core.cache import close_redis
 from app.core.cache import init_redis
+from app.core.connection_budget import current_demand
+from app.core.connection_budget import over_budget
+from app.core.connection_budget import read_ceiling
 from app.core.logging import get_logger
 from app.core.logging import setup_logging
 from app.core.security import TokenRateLimitError
 from app.core.security_middleware import SecurityHeadersMiddleware
+from app.core.sentry import init_sentry
 from app.core.settings import settings
-from app.core.tenant import tenant_context
-from app.database import ADDITIONAL_DATABASE_MODE
+from app.database import async_engine
 from app.database import close_db
-from app.database import database_mode_variable
 from app.database import init_db
 
 logger = get_logger("app")
@@ -51,57 +59,7 @@ def custom_generate_unique_id(route: APIRoute) -> str:
     return f"{tag}-{route.name}"
 
 
-# Keys whose values are redacted from Sentry events, in addition to the
-# `send_default_pii=False` SDK setting, as defense in depth against PII/secret
-# leakage via exception stack frame locals, request data, and extra context.
-SENTRY_SENSITIVE_KEYS = (
-    "password",
-    "token",
-    "secret",
-    "authorization",
-    "email",
-    "phone",
-    "totp",
-    "recovery_code",
-)
-
-
-def _scrub_sensitive_data(data: Any) -> Any:  # noqa: ANN401
-    """Recursively redact known-sensitive keys from Sentry event data.
-
-    Args:
-        data: A Sentry event, or any nested value within one.
-
-    Returns:
-        The same structure with values under sensitive keys replaced.
-    """
-    if isinstance(data, dict):
-        return {
-            key: "[Filtered]"
-            if isinstance(key, str)
-            and any(sensitive in key.lower() for sensitive in SENTRY_SENSITIVE_KEYS)
-            else _scrub_sensitive_data(value)
-            for key, value in data.items()
-        }
-    if isinstance(data, list):
-        return [_scrub_sensitive_data(item) for item in data]
-    return data
-
-
-def _before_send(event: Event, hint: Hint) -> Event | None:
-    """Scrub known-sensitive keys from a Sentry event before it is sent."""
-    scrubbed: Event = _scrub_sensitive_data(event)
-    return scrubbed
-
-
-if settings.SENTRY_DSN and settings.ENVIRONMENT != "local":
-    sentry_sdk.init(
-        dsn=str(settings.SENTRY_DSN),
-        enable_tracing=True,
-        # Do not attach request cookies/headers/IP or user data by default.
-        send_default_pii=False,
-        before_send=_before_send,
-    )
+init_sentry()
 
 
 @asynccontextmanager
@@ -118,18 +76,40 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     setup_logging()
     logger.info("application_starting", environment=settings.ENVIRONMENT)
 
-    try:
-        from app.core.telemetry import setup_tracing
-
-        setup_tracing(service_name=settings.PROJECT_NAME)
-    except Exception:
-        pass
+    # Telemetry needs no setup. FastAPI instruments itself and reads
+    # `OTEL_SERVICE_NAME` and `OTEL_EXPORTER_OTLP_ENDPOINT` from the
+    # environment. Installing a provider here would win the SDK's one-shot
+    # latch and silence all of it, see `app/core/telemetry.py`.
 
     try:
         await init_db()
         logger.info("database_initialized")
+    except Exception:
+        logger.exception("database_init_failed")
+
+    # Refuse to start when the pool can ask for more connections than the
+    # server will grant. A database that cannot be reached is a different
+    # problem, already logged above, so this warns and carries on rather
+    # than turning an outage into a second failure nobody can act on.
+    try:
+        ceiling = await read_ceiling(async_engine)
     except Exception as e:
-        logger.error("database_init_failed", error=str(e))
+        logger.warning("connection_budget_unchecked", error=str(e))
+    else:
+        demand = current_demand()
+        complaint = over_budget(demand, ceiling)
+        if complaint is not None:
+            logger.error(
+                "connection_budget_exceeded",
+                demand=demand,
+                usable=ceiling.usable,
+            )
+            raise RuntimeError(complaint)
+        logger.info(
+            "connection_budget_checked",
+            demand=demand,
+            usable=ceiling.usable,
+        )
 
     try:
         await init_redis()
@@ -150,6 +130,35 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("application_shutdown_complete")
 
 
+def _documentation_description() -> str:
+    """The text the interactive docs open with: what this is, then where to start.
+
+    Without the steps, the first screen is a long list of endpoints in no
+    particular order, and a new reader has to guess that registering comes
+    first and that the Authorize button is what signs the rest in.
+    """
+    text = (
+        "Generic e-commerce business intelligence platform: data mining and machine learning driven marketing/sales insights (frequent itemsets, clustering, forecasting, unit economics).\n\n"
+        "**Getting started**\n\n"
+        f"1. Register with `POST {settings.API_V1_STR}/auth/register`, "
+        "the example body is ready to run once the email is a new one.\n"
+        "2. Press **Authorize**, sign in with the same email as the username and "
+        "the same password, and leave the client fields empty.\n"
+        "3. Try any other endpoint, it now sends your token.\n"
+    )
+    links = [
+        f"[{label}]({url})"
+        for label, url in (
+            ("Terms of service", settings.TERMS_OF_SERVICE_URL),
+            ("Privacy policy", settings.PRIVACY_POLICY_URL),
+        )
+        if url
+    ]
+    if links:
+        text += "\n" + ", ".join(links) + "\n"
+    return text
+
+
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -160,13 +169,16 @@ def create_app() -> FastAPI:
     # tenant, API-key and file endpoint, so they are served only in local
     # development. Passing None to FastAPI unregisters the routes outright
     # rather than hiding them. To expose them in staging too, widen this to
-    # `settings.ENVIRONMENT != "production"`.
+    # `settings.ENVIRONMENT != "production"`, and then turn off
+    # `persistAuthorization` below, it keeps the bearer token in the
+    # browser's local storage.
     serve_documentation = settings.ENVIRONMENT == "local"
 
     app = FastAPI(
         title=settings.PROJECT_NAME,
-        description="Generic e-commerce business intelligence platform: data mining and machine learning driven marketing/sales insights (frequent itemsets, clustering, forecasting, unit economics).",
-        version="1.0.0",
+        description=_documentation_description(),
+        terms_of_service=settings.TERMS_OF_SERVICE_URL or None,
+        version=settings.RELEASE,
         openapi_url=(
             f"{settings.API_V1_STR}/openapi.json" if serve_documentation else None
         ),
@@ -174,10 +186,28 @@ def create_app() -> FastAPI:
         docs_url="/try" if serve_documentation else None,
         redoc_url="/documentation" if serve_documentation else None,
         lifespan=lifespan,
+        # Collapsed, so the groups read as a list to pick from rather than
+        # a page to scroll past, and the sign-in is kept across a reload
+        # instead of the next call failing with a 401 and no hint why.
+        swagger_ui_parameters={
+            "docExpansion": "none",
+            "persistAuthorization": True,
+        },
     )
+
+    if serve_documentation:
+        # A bare `{"detail": "Not Found"}` at the root told a first-time
+        # developer nothing about where the interactive docs are.
+        @app.get("/", include_in_schema=False)
+        async def root() -> RedirectResponse:
+            return RedirectResponse("/try")
 
     # Compression middleware, for performance.
     app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+    # Keeps the administration surface to private networks. Inside the
+    # security headers, so its 404 carries them like any other.
+    app.add_middleware(AdminNetworkMiddleware, networks=settings.ADMIN_ALLOWED_NETWORKS)
 
     # Security headers and bot blocking middleware.
     app.add_middleware(SecurityHeadersMiddleware)
@@ -185,81 +215,40 @@ def create_app() -> FastAPI:
     # Request ID middleware, for tracing requests across services.
     app.add_middleware(RequestIDMiddleware)
 
+    # Turns away client builds older than the oldest one still served.
+    app.add_middleware(
+        ClientVersionMiddleware,
+        minimum=settings.MINIMUM_CLIENT_VERSION,
+        path_prefix=settings.API_V1_STR,
+    )
+
     # Idempotency middleware that protects mutating endpoints from duplicate processing.
     # Placed after RequestIDMiddleware for correlation IDs in logs.
     # Middleware runs in reverse registration order (LIFO) in Starlette.
     app.add_middleware(IdempotencyMiddleware)
 
-    # Database mode middleware.
-    # Sets the database_mode_variable contextvar from the X-Database-Mode header before
-    # request processing. get_async_session() reads the contextvar to route
-    # database queries to the additional database when mode is "additional".
-    # Unknown modes are rejected with 400 so callers get immediate feedback
-    # instead of silently routing to the default database.
-    @app.middleware("http")
-    async def database_mode_middleware(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        raw = request.headers.get("X-Database-Mode", "")
-        mode = raw.strip().lower() if raw else ""
-        if mode and mode != ADDITIONAL_DATABASE_MODE:
-            return Response(
-                content=f"Unknown database mode: {mode}",
-                status_code=400,
-            )
-        token = database_mode_variable.set(mode)
-        try:
-            response = await call_next(request)
-        finally:
-            database_mode_variable.reset(token)
-        return response
+    # Routes the request to the database its `X-Database-Mode` header names.
+    app.add_middleware(DatabaseModeMiddleware)
 
-    # Tenant context middleware.
-    #
-    # This looks like a no-op and is not. `request.state.tenant_id` is set by
-    # `get_current_user`, a dependency, which runs downstream of every
-    # middleware, so the value read here is always None. What matters is the
-    # `with` block: it scopes the tenant ContextVar to this request and
-    # restores it afterwards. Without it, the tenant set by one request's
-    # dependency stays set for the next request handled on the same task, so
-    # an unauthenticated request inherits the previous caller's tenant.
-    # `tests/core/test_tenant.py` covers exactly that.
-    @app.middleware("http")
-    async def tenant_middleware(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        """Scope the tenant context to this request."""
-        tenant_id = getattr(request.state, "tenant_id", None)
+    # Scopes the tenant context to one request, see the class for why it
+    # is not the no-op it looks like.
+    app.add_middleware(TenantContextMiddleware)
 
-        with tenant_context(tenant_id):
-            response = await call_next(request)
+    # Caps request bodies at the largest upload plus room for the multipart
+    # framing, before anything reads them. Inside the logging layer, so a
+    # refused request is still logged.
+    app.add_middleware(
+        RequestBodyLimitMiddleware,
+        maximum=settings.STORAGE_MAX_FILE_SIZE + 1_048_576,
+    )
 
-        return response
+    # Ceiling on what one caller can ask of any route, and a block for IPs
+    # that probe. Registered just before the logging layer, so a 429 is
+    # logged and, with CORS outside both, carries CORS headers.
+    app.add_middleware(GlobalRateLimitMiddleware)
 
     # Request logging middleware.
-    @app.middleware("http")
-    async def logging_middleware(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        """Log all requests with timing."""
-        start_time = time.time()
-
-        response = await call_next(request)
-
-        duration = time.time() - start_time
-
-        logger.info(
-            "request_completed",
-            method=request.method,
-            path=request.url.path,
-            status_code=response.status_code,
-            duration_ms=round(duration * 1000, 2),
-        )
-
-        return response
+    app.add_middleware(RequestLoggingMiddleware)
 
     # CORS middleware. Registered last (outermost), so it wraps every other
     # middleware and the exception handlers below. Starlette runs
@@ -287,9 +276,18 @@ def create_app() -> FastAPI:
                 "X-Idempotency-Key",
                 "X-API-Key",
                 "X-Request-ID",
+                "X-Client-Version",
                 "Accept",
             ],
         )
+
+    # Administration surface handler.
+    @app.exception_handler(NotSignedInError)
+    async def not_signed_in_handler(
+        request: Request, exception: NotSignedInError
+    ) -> RedirectResponse:
+        """Send somebody without a session to the sign-in page."""
+        return RedirectResponse("/admin/login", status_code=303)
 
     # Token rate limit handler.
     @app.exception_handler(TokenRateLimitError)
@@ -319,13 +317,33 @@ def create_app() -> FastAPI:
             method=request.method,
         )
 
+        # This handler runs in Starlette's outermost layer, outside the
+        # request ID middleware, so the header is added by hand. Without it
+        # the one response a user is likely to report carried nothing to
+        # find its log line by.
+        request_id = getattr(request.state, "request_id", None)
         return JSONResponse(
             status_code=500,
             content={"detail": "Internal server error"},
+            headers={"X-Request-ID": request_id} if request_id else None,
         )
 
     # Include API router.
     app.include_router(api_v1_router)
+
+    # At the domain's root, where the platforms look for them.
+    app.include_router(well_known_router)
+
+    # Mounted beside the API rather than deployed separately: it reads the
+    # same models through the same session.
+    app.include_router(admin_router)
+
+    # Its one stylesheet, same origin so the policy needs no inline block.
+    app.mount(
+        "/admin/static",
+        StaticFiles(directory=Path(__file__).parent / "admin" / "static"),
+        name="admin_static",
+    )
 
     return app
 

@@ -1,5 +1,8 @@
 """Unit tests for `AuthService`."""
 
+import time
+from datetime import UTC
+from datetime import datetime
 from typing import Any
 from typing import cast
 from unittest.mock import ANY
@@ -8,26 +11,102 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 from uuid import uuid7
 
+import httpx
 import pytest
+from jwt import InvalidTokenError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.encryption import crypto
 from app.core.security import TokenRateLimitError
 from app.core.security import decode_token
 from app.core.security import generate_password_hash
+from app.core.settings import settings
 from app.core.tenant import system_context
+from app.core.tenant import tenant_context
+from app.models.consent_record import MINIMUM_AGE_KIND
 from app.models.user import UserRole
+from app.repositories.consent_record_repository import ConsentRecordRepository
+from app.repositories.user_repository import UserRepository
 from app.schemas.auth import RegisterRequest
+from app.schemas.user import UserUpdateMe
 from app.services.auth_service import AuthenticationError
 from app.services.auth_service import AuthService
 from app.services.auth_service import EmailAlreadyExistsError
 from app.services.auth_service import InvalidCredentialsError
+from app.services.auth_service import LoginThrottledError
+from app.services.auth_service import MinimumAgeNotConfirmedError
+from app.services.auth_service import OAuthProviderUnavailableError
 from app.services.auth_service import UserInactiveError
+from app.services.auth_service import UsernameAlreadyExistsError
 from app.services.auth_service import UserNotFoundError
+from app.services.user_service import UserService
 
 
 def _auth_service(session: AsyncSession) -> AuthService:
     return AuthService(cast(AsyncSession, session))
+
+
+async def _plant_extra_credentials(session: AsyncSession, user: Any) -> None:  # noqa: ANN401
+    """Give an account a passkey, an API key, a TOTP secret and a recovery code."""
+    from app.core.encryption import encrypt
+    from app.models.api_key import APIKey
+    from app.models.totp_recovery_code import TotpRecoveryCode
+    from app.models.webauthn_credential import WebAuthnCredential
+
+    session.add_all(
+        [
+            WebAuthnCredential(
+                user_id=user.id,
+                credential_id=f"credential-{user.id}",
+                public_key="key",
+                user_handle="handle",
+                device_name="Phone",
+                tenant_id=user.tenant_id,
+            ),
+            APIKey(
+                key_id=f"key_{user.id}",
+                key_hash="hash",
+                key_prefix="sk_test",
+                name="Integration",
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+            ),
+            TotpRecoveryCode(user_id=user.id, code_hash="hash"),
+        ]
+    )
+    with system_context():
+        await UserRepository(session).update(
+            user.id,
+            {
+                "totp_secret_encrypted": encrypt("JBSWY3DPEHPK3PXP"),
+                "is_2fa_enabled": True,
+                "totp_confirmed_at": datetime.now(UTC),
+            },
+        )
+    await session.flush()
+
+
+async def _remaining_extra_credentials(
+    session: AsyncSession,
+    user_id: Any,  # noqa: ANN401
+) -> dict[str, int]:
+    """Count the passkeys, live API keys and recovery codes an account has."""
+    from app.models.api_key import APIKey
+    from app.models.totp_recovery_code import TotpRecoveryCode
+    from app.models.webauthn_credential import WebAuthnCredential
+
+    counts = {}
+    for name, model in {
+        "passkeys": WebAuthnCredential,
+        "api_keys": APIKey,
+        "recovery_codes": TotpRecoveryCode,
+    }.items():
+        rows = await session.execute(select(model).where(model.user_id == user_id))
+        counts[name] = sum(
+            1 for row in rows.scalars() if getattr(row, "deleted_at", None) is None
+        )
+    return counts
 
 
 class TestAuthService:
@@ -94,6 +173,61 @@ class TestAuthService:
                 email="test@example.com",
                 password="wrongpassword",
             )
+
+    @pytest.mark.asyncio
+    async def test_authenticate_refuses_a_throttled_account(
+        self, session: AsyncSession
+    ) -> None:
+        """A closed account is refused before the password is looked at."""
+        auth_service = _auth_service(session)
+        await auth_service.register(
+            RegisterRequest(email="test@example.com", password="password123")
+        )
+
+        with patch(
+            "app.services.auth_service.count_login_attempt",
+            AsyncMock(return_value=30),
+        ):
+            with pytest.raises(LoginThrottledError) as raised:
+                await auth_service.authenticate(
+                    email="test@example.com", password="password123"
+                )
+
+        assert raised.value.retry_after == 30
+
+    @pytest.mark.asyncio
+    async def test_every_attempt_is_counted_and_only_success_clears(
+        self, session: AsyncSession
+    ) -> None:
+        """Attempts count before the password check, a good login clears them."""
+        auth_service = _auth_service(session)
+        await auth_service.register(
+            RegisterRequest(email="test@example.com", password="password123")
+        )
+        count = AsyncMock(return_value=0)
+        clear = AsyncMock()
+
+        with (
+            patch("app.services.auth_service.count_login_attempt", count),
+            patch("app.services.auth_service.clear_login_attempts", clear),
+        ):
+            with pytest.raises(InvalidCredentialsError):
+                await auth_service.authenticate(
+                    "test@example.com", "wrong-password", client_host="192.0.2.7"
+                )
+            with pytest.raises(InvalidCredentialsError):
+                await auth_service.authenticate(
+                    "nobody@example.com", "password123", client_host="192.0.2.7"
+                )
+            assert count.await_count == 2
+            clear.assert_not_awaited()
+
+            await auth_service.authenticate(
+                "test@example.com", "password123", client_host="192.0.2.7"
+            )
+
+        count.assert_awaited_with("test@example.com", "192.0.2.7")
+        clear.assert_awaited_once_with("test@example.com", "192.0.2.7")
 
     @pytest.mark.asyncio
     async def test_authenticate_user_not_found(self, session: AsyncSession) -> None:
@@ -272,6 +406,107 @@ class TestAuthService:
                 )
             )
 
+    @pytest.mark.asyncio
+    async def test_register_stores_the_handle_and_its_normalised_form(
+        self, session: AsyncSession
+    ) -> None:
+        """Registering with a handle should store both spellings of it."""
+        auth_service = _auth_service(session)
+
+        user = await auth_service.register(
+            RegisterRequest(
+                email="handle@example.com",
+                password="password123",
+                username="Thanásis",
+            )
+        )
+
+        assert user.username == "Thanásis"
+        assert user.username_normalized == "thanasis"
+
+    @pytest.mark.asyncio
+    async def test_register_existing_username_raises_error(
+        self, session: AsyncSession
+    ) -> None:
+        """A handle already held should raise UsernameAlreadyExistsError.
+
+        Compared on the normalised form, so a different spelling of the
+        same handle is still a conflict rather than a second account.
+        """
+        auth_service = _auth_service(session)
+        await auth_service.register(
+            RegisterRequest(
+                email="first-holder@example.com",
+                password="password123",
+                username="Thanásis",
+            )
+        )
+
+        with pytest.raises(UsernameAlreadyExistsError):
+            await auth_service.register(
+                RegisterRequest(
+                    email="second-holder@example.com",
+                    password="password123",
+                    username="thanasis",
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_register_without_confirming_the_minimum_age_is_refused(
+        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Refused, and no account is left behind to be cleaned up."""
+        monkeypatch.setattr(settings, "MINIMUM_AGE", 15)
+        auth_service = _auth_service(session)
+
+        with pytest.raises(MinimumAgeNotConfirmedError, match="15"):
+            await auth_service.register(
+                RegisterRequest(email="too-young@example.com", password="password123")
+            )
+
+        with system_context():
+            assert (
+                await UserRepository(session).get_by_email("too-young@example.com")
+                is None
+            )
+
+    @pytest.mark.asyncio
+    async def test_register_keeps_the_age_it_was_confirmed_against(
+        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The age goes in as the document version, so a later change of
+        the minimum shows in what each account actually agreed to."""
+        monkeypatch.setattr(settings, "MINIMUM_AGE", 15)
+        auth_service = _auth_service(session)
+
+        user = await auth_service.register(
+            RegisterRequest(
+                email="old-enough@example.com",
+                password="password123",
+                is_minimum_age_confirmed=True,
+            )
+        )
+
+        with system_context():
+            current = await ConsentRecordRepository(session).current_for(user.id)
+        assert current[MINIMUM_AGE_KIND].is_granted is True
+        assert current[MINIMUM_AGE_KIND].document_version == "15"
+
+    @pytest.mark.asyncio
+    async def test_register_asks_nothing_when_there_is_no_minimum(
+        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "MINIMUM_AGE", 0)
+        auth_service = _auth_service(session)
+
+        user = await auth_service.register(
+            RegisterRequest(email="no-minimum@example.com", password="password123")
+        )
+
+        with system_context():
+            current = await ConsentRecordRepository(session).current_for(user.id)
+        assert MINIMUM_AGE_KIND not in current
+
     def test_create_tokens_returns_token_response(self, session: AsyncSession) -> None:
         """create_tokens should return TokenResponse with access and refresh tokens."""
         auth_service = _auth_service(session)
@@ -292,6 +527,13 @@ class TestAuthService:
         assert tokens.refresh_token
         assert tokens.token_type == "bearer"
         assert tokens.expires_in > 0
+        assert abs(decode_token(tokens.access_token)["auth_time"] - time.time()) < 5
+        assert "auth_time" in decode_token(tokens.refresh_token)
+
+        # A token from before the claim existed does not gain one on refresh.
+        legacy = auth_service.create_tokens(user, refreshed_from={})
+        assert "auth_time" not in decode_token(legacy.access_token)
+        assert "auth_time" not in decode_token(legacy.refresh_token)
 
     @pytest.mark.asyncio
     async def test_change_password_wrong_current_raises_error(
@@ -321,13 +563,113 @@ class TestAuthService:
         )
         assert user.is_verified is False
 
-        await auth_service.verify_user(user.id)
+        await auth_service.verify_user(user.id, crypto.hash_for_search(user.email))
 
         with system_context():
             reloaded = await auth_service.user_repository.get(user.id)
 
         assert reloaded is not None
         assert reloaded.is_verified is True
+
+    @pytest.mark.asyncio
+    async def test_verify_user_refuses_a_token_for_another_email(
+        self, session: AsyncSession
+    ) -> None:
+        """A link mailed to the old address must not verify the new one."""
+        auth_service = _auth_service(session)
+        user = await auth_service.register(
+            RegisterRequest(email="current@example.com", password="password123")
+        )
+
+        with pytest.raises(AuthenticationError):
+            await auth_service.verify_user(
+                user.id, crypto.hash_for_search("previous@example.com")
+            )
+
+        with system_context():
+            reloaded = await auth_service.user_repository.get(user.id)
+        assert reloaded is not None
+        assert reloaded.is_verified is False
+
+    @pytest.mark.asyncio
+    async def test_verify_user_moves_the_account_to_the_waiting_address(
+        self, session: AsyncSession
+    ) -> None:
+        """The new address's own link completes the change and revokes older links."""
+        auth_service = _auth_service(session)
+        user = await auth_service.register(
+            RegisterRequest(email="before@example.com", password="password123")
+        )
+        with system_context():
+            await auth_service.user_repository.update(
+                user.id, {"pending_email": "after@example.com"}
+            )
+
+        with patch("app.services.auth_service.purge_user_tokens", AsyncMock()) as purge:
+            await auth_service.verify_user(
+                user.id, crypto.hash_for_search("after@example.com")
+            )
+
+        with system_context():
+            reloaded = await auth_service.user_repository.get(user.id)
+        assert reloaded is not None
+        assert reloaded.email == "after@example.com"
+        assert reloaded.pending_email is None
+        assert reloaded.is_verified is True
+        purge.assert_awaited_once_with(user.id)
+
+    @pytest.mark.asyncio
+    async def test_verify_user_with_the_current_address_link_leaves_the_change_waiting(
+        self, session: AsyncSession
+    ) -> None:
+        """Only the new address's own link moves the account there."""
+        auth_service = _auth_service(session)
+        user = await auth_service.register(
+            RegisterRequest(email="current2@example.com", password="password123")
+        )
+        with system_context():
+            await auth_service.user_repository.update(
+                user.id, {"pending_email": "next2@example.com"}
+            )
+
+        await auth_service.verify_user(
+            user.id, crypto.hash_for_search("current2@example.com")
+        )
+
+        with system_context():
+            reloaded = await auth_service.user_repository.get(user.id)
+        assert reloaded is not None
+        assert reloaded.email == "current2@example.com"
+        assert reloaded.pending_email == "next2@example.com"
+        assert reloaded.is_verified is True
+
+    @pytest.mark.asyncio
+    async def test_verify_user_leaves_the_change_waiting_when_the_address_was_taken(
+        self, session: AsyncSession
+    ) -> None:
+        """Another account registered the address first, so nothing moves."""
+        auth_service = _auth_service(session)
+        user = await auth_service.register(
+            RegisterRequest(email="staying@example.com", password="password123")
+        )
+        with system_context():
+            await auth_service.user_repository.update(
+                user.id, {"pending_email": "claimed@example.com"}
+            )
+        await auth_service.register(
+            RegisterRequest(email="claimed@example.com", password="password123")
+        )
+
+        with pytest.raises(AuthenticationError, match="taken"):
+            await auth_service.verify_user(
+                user.id, crypto.hash_for_search("claimed@example.com")
+            )
+
+        with system_context():
+            reloaded = await auth_service.user_repository.get(user.id)
+        assert reloaded is not None
+        assert reloaded.email == "staying@example.com"
+        assert reloaded.pending_email == "claimed@example.com"
 
     @pytest.mark.asyncio
     async def test_refresh_tokens_blacklists_old_refresh_token(
@@ -480,6 +822,72 @@ class TestAuthServiceCreateUser:
         assert user.role == UserRole.SUPERUSER
 
 
+class TestPasswordChangesEndSessions:
+    """A new password must sign out every token issued before it."""
+
+    @staticmethod
+    async def _register_with_tokens(
+        auth_service: AuthService, email: str
+    ) -> tuple[Any, Any]:
+        """Register a user and issue them a token pair.
+
+        Args:
+            auth_service: Service under test.
+            email: Email for the new user.
+
+        Returns:
+            The user and their tokens.
+        """
+        user = await auth_service.register(
+            RegisterRequest(email=email, password="oldpassword1")
+        )
+        return user, auth_service.create_tokens(user)
+
+    @pytest.mark.asyncio
+    async def test_a_reset_refuses_earlier_refresh_tokens(
+        self, session: AsyncSession
+    ) -> None:
+        """Someone holding a stolen token loses it once the owner resets."""
+        auth_service = _auth_service(session)
+        user, tokens = await self._register_with_tokens(
+            auth_service, "reset-ends@example.com"
+        )
+
+        with (
+            patch(
+                "app.core.security.verify_password_reset_token",
+                AsyncMock(return_value=user.id),
+            ),
+            patch(
+                "app.services.auth_service.is_token_blacklisted",
+                AsyncMock(return_value=False),
+            ),
+        ):
+            await auth_service.reset_password("valid-token", "newpassword2")
+            with pytest.raises(AuthenticationError, match="password change"):
+                await auth_service.refresh_tokens(tokens.refresh_token)
+
+    @pytest.mark.asyncio
+    async def test_a_change_refuses_earlier_refresh_tokens(
+        self, session: AsyncSession
+    ) -> None:
+        """Changing the password signs out the other devices too."""
+        auth_service = _auth_service(session)
+        user, tokens = await self._register_with_tokens(
+            auth_service, "change-ends@example.com"
+        )
+
+        with patch(
+            "app.services.auth_service.is_token_blacklisted",
+            AsyncMock(return_value=False),
+        ):
+            # A signed-in request carries the user's tenant.
+            with tenant_context(user.tenant_id):
+                await auth_service.change_password(user, "oldpassword1", "newpassword2")
+            with pytest.raises(AuthenticationError, match="password change"):
+                await auth_service.refresh_tokens(tokens.refresh_token)
+
+
 class TestResetPassword:
     """Tests for AuthService.reset_password."""
 
@@ -514,6 +922,85 @@ class TestResetPassword:
         )
         assert authenticated is not None
         assert authenticated.id == user.id
+
+    @pytest.mark.asyncio
+    async def test_reset_cancels_a_waiting_email_change(
+        self, session: AsyncSession
+    ) -> None:
+        """A reset is how the owner takes back an account somebody asked to move."""
+        auth_service = _auth_service(session)
+        user = await auth_service.register(
+            RegisterRequest(email="taken-back@example.com", password="oldpassword1")
+        )
+        with system_context():
+            await auth_service.user_repository.update(
+                user.id, {"pending_email": "thief@example.com"}
+            )
+
+        with patch(
+            "app.core.security.verify_password_reset_token",
+            AsyncMock(return_value=user.id),
+        ):
+            await auth_service.reset_password("valid-token", "newpassword2")
+
+        with system_context():
+            reloaded = await auth_service.user_repository.get(user.id)
+        assert reloaded is not None
+        assert reloaded.pending_email is None
+
+    @pytest.mark.asyncio
+    async def test_weak_password_does_not_consume_the_token(
+        self, session: AsyncSession
+    ) -> None:
+        """A rejected password must leave the one-time link usable."""
+        auth_service = _auth_service(session)
+        consume = AsyncMock(return_value=uuid7())
+
+        with patch("app.core.security.verify_password_reset_token", consume):
+            with pytest.raises(ValueError, match="at least 8"):
+                await auth_service.reset_password("valid-token", "short")
+
+        consume.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_reset_removes_passkeys_and_keys_but_keeps_the_second_factor(
+        self, session: AsyncSession
+    ) -> None:
+        """A thief's passkey or API key must go, the owner's TOTP must stay."""
+        auth_service = _auth_service(session)
+        user = await auth_service.register(
+            RegisterRequest(email="passkeys@example.com", password="oldpassword1")
+        )
+        await _plant_extra_credentials(session, user)
+
+        with (
+            patch(
+                "app.core.security.verify_password_reset_token",
+                AsyncMock(return_value=user.id),
+            ),
+            patch("app.services.auth_service.purge_user_tokens", AsyncMock()) as purge,
+        ):
+            await auth_service.reset_password("valid-token", "newpassword2")
+
+        purge.assert_awaited_once_with(user.id)
+        assert await _remaining_extra_credentials(session, user.id) == {
+            "passkeys": 0,
+            "api_keys": 0,
+            "recovery_codes": 1,
+        }
+        with system_context():
+            reloaded = await auth_service.user_repository.get(user.id)
+        assert reloaded is not None
+        assert reloaded.is_2fa_enabled is True
+        assert reloaded.totp_secret_encrypted is not None
+
+        with patch(
+            "app.services.two_factor_service.TwoFactorAuthService.issue_challenge",
+            AsyncMock(return_value="challenge"),
+        ):
+            response = await auth_service.issue_login_response(reloaded)
+        assert response.requires_2fa is True
+        assert response.access_token is None
 
     @pytest.mark.asyncio
     async def test_reset_password_invalid_token(self, session: AsyncSession) -> None:
@@ -867,6 +1354,218 @@ class TestGoogleLogin:
         assert oauth.provider_email == "existing@example.com"
 
     @pytest.mark.asyncio
+    async def test_google_login_neutralizes_unverified_account(
+        self, session: AsyncSession
+    ) -> None:
+        """An address nobody proved is taken from whoever registered it."""
+        auth_service = _auth_service(session)
+        squatter = await auth_service.register(
+            RegisterRequest(email="victim@example.com", password="attackerpass1")
+        )
+        stolen = auth_service.create_tokens(squatter)
+        squatter_version = squatter.token_version
+        mock_async_client = self._setup_httpx_mock(
+            self._make_token_response(),
+            self._make_userinfo_response(user_id="g-555", email="victim@example.com"),
+        )
+
+        with (
+            patch(
+                "app.core.security.verify_google_oauth_state",
+                AsyncMock(return_value="http://cb"),
+            ),
+            patch("httpx.AsyncClient", mock_async_client),
+            patch("app.services.auth_service.purge_user_tokens", AsyncMock()) as purge,
+        ):
+            await auth_service.google_login("code", "state", "http://cb")
+            with pytest.raises(AuthenticationError, match="password change"):
+                await auth_service.refresh_tokens(stolen.refresh_token)
+
+        purge.assert_awaited_once_with(squatter.id)
+        with pytest.raises(InvalidCredentialsError):
+            await auth_service.authenticate("victim@example.com", "attackerpass1")
+        with system_context():
+            reloaded = await auth_service.user_repository.get(squatter.id)
+        assert reloaded is not None
+        assert reloaded.is_verified is True
+        assert reloaded.token_version == squatter_version + 1
+
+    @pytest.mark.asyncio
+    async def test_google_login_removes_what_the_squatter_added(
+        self, session: AsyncSession
+    ) -> None:
+        """Passkeys, API keys and a TOTP factor outlive a password change."""
+        auth_service = _auth_service(session)
+        squatter = await auth_service.register(
+            RegisterRequest(email="victim2@example.com", password="attackerpass1")
+        )
+        await _plant_extra_credentials(session, squatter)
+        mock_async_client = self._setup_httpx_mock(
+            self._make_token_response(),
+            self._make_userinfo_response(user_id="g-556", email="victim2@example.com"),
+        )
+
+        with (
+            patch(
+                "app.core.security.verify_google_oauth_state",
+                AsyncMock(return_value="http://cb"),
+            ),
+            patch("httpx.AsyncClient", mock_async_client),
+        ):
+            tokens = await auth_service.google_login("code", "state", "http://cb")
+
+        assert tokens.access_token
+        assert await _remaining_extra_credentials(session, squatter.id) == {
+            "passkeys": 0,
+            "api_keys": 0,
+            "recovery_codes": 0,
+        }
+        with system_context():
+            reloaded = await auth_service.user_repository.get(squatter.id)
+        assert reloaded is not None
+        assert reloaded.is_2fa_enabled is False
+        assert reloaded.totp_secret_encrypted is None
+        assert reloaded.totp_confirmed_at is None
+
+    @pytest.mark.asyncio
+    async def test_google_login_drops_an_email_change_the_squatter_left(
+        self, session: AsyncSession
+    ) -> None:
+        """Otherwise the owner's next verification link would go to the squatter."""
+        auth_service = _auth_service(session)
+        squatter = await auth_service.register(
+            RegisterRequest(email="victim3@example.com", password="attackerpass1")
+        )
+        with system_context():
+            await auth_service.user_repository.update(
+                squatter.id, {"pending_email": "squatter@example.com"}
+            )
+        mock_async_client = self._setup_httpx_mock(
+            self._make_token_response(),
+            self._make_userinfo_response(user_id="g-558", email="victim3@example.com"),
+        )
+
+        with (
+            patch(
+                "app.core.security.verify_google_oauth_state",
+                AsyncMock(return_value="http://cb"),
+            ),
+            patch("httpx.AsyncClient", mock_async_client),
+        ):
+            await auth_service.google_login("code", "state", "http://cb")
+
+        with system_context():
+            reloaded = await auth_service.user_repository.get(squatter.id)
+        assert reloaded is not None
+        assert reloaded.pending_email is None
+
+    @pytest.mark.asyncio
+    async def test_google_login_of_a_clean_unverified_account_still_signs_in(
+        self, session: AsyncSession
+    ) -> None:
+        """The owner who registered first, then used Google, gets tokens."""
+        auth_service = _auth_service(session)
+        await auth_service.register(
+            RegisterRequest(email="owner@example.com", password="password123")
+        )
+        mock_async_client = self._setup_httpx_mock(
+            self._make_token_response(),
+            self._make_userinfo_response(user_id="g-557", email="owner@example.com"),
+        )
+
+        with (
+            patch(
+                "app.core.security.verify_google_oauth_state",
+                AsyncMock(return_value="http://cb"),
+            ),
+            patch("httpx.AsyncClient", mock_async_client),
+        ):
+            tokens = await auth_service.google_login("code", "state", "http://cb")
+
+        assert tokens.access_token and tokens.refresh_token
+
+    @pytest.mark.asyncio
+    async def test_google_login_for_a_waiting_address_cannot_take_the_account(
+        self, session: AsyncSession
+    ) -> None:
+        """An address nobody has proven never finds the account it is moving to.
+
+        A change used to apply at once and leave the account unverified, so a
+        Google sign in for a mistyped address took the account, 2FA and all.
+        """
+        auth_service = _auth_service(session)
+        owner = await auth_service.register(
+            RegisterRequest(email="owner3@example.com", password="password123")
+        )
+        await _plant_extra_credentials(session, owner)
+        with system_context():
+            await auth_service.user_repository.set_verified(owner.id)
+            with patch(
+                "app.services.user_service.AuthService.send_verification_email",
+                AsyncMock(),
+            ):
+                await UserService(session).update_profile(
+                    owner,
+                    UserUpdateMe(
+                        email="mistyped@example.com", current_password="password123"
+                    ),
+                )
+        mock_async_client = self._setup_httpx_mock(
+            self._make_token_response(),
+            self._make_userinfo_response(user_id="g-559", email="mistyped@example.com"),
+        )
+
+        with (
+            patch(
+                "app.core.security.verify_google_oauth_state",
+                AsyncMock(return_value="http://cb"),
+            ),
+            patch("httpx.AsyncClient", mock_async_client),
+        ):
+            await auth_service.google_login("code", "state", "http://cb")
+
+        newcomer = await auth_service.user_repository.get_by_email(
+            "mistyped@example.com"
+        )
+        assert newcomer is not None
+        assert newcomer.id != owner.id
+        with system_context():
+            reloaded = await auth_service.user_repository.get(owner.id)
+        assert reloaded is not None
+        assert reloaded.email == "owner3@example.com"
+        assert reloaded.is_2fa_enabled is True
+        assert await _remaining_extra_credentials(session, owner.id) == {
+            "passkeys": 1,
+            "api_keys": 1,
+            "recovery_codes": 1,
+        }
+
+    @pytest.mark.asyncio
+    async def test_clearing_access_can_keep_the_second_factor(
+        self, session: AsyncSession
+    ) -> None:
+        """Without `second_factor` the passkeys and keys go, TOTP stays."""
+        auth_service = _auth_service(session)
+        user = await auth_service.register(
+            RegisterRequest(email="keep2fa@example.com", password="password123")
+        )
+        await _plant_extra_credentials(session, user)
+
+        with system_context():
+            await auth_service._clear_account_access(user.id, second_factor=False)
+
+        assert await _remaining_extra_credentials(session, user.id) == {
+            "passkeys": 0,
+            "api_keys": 0,
+            "recovery_codes": 1,
+        }
+        with system_context():
+            reloaded = await auth_service.user_repository.get(user.id)
+        assert reloaded is not None
+        assert reloaded.is_2fa_enabled is True
+        assert reloaded.totp_secret_encrypted is not None
+
+    @pytest.mark.asyncio
     async def test_google_login_inactive_user(self, session: AsyncSession) -> None:
         """Inactive user should raise UserInactiveError."""
         auth_service = _auth_service(session)
@@ -897,6 +1596,432 @@ class TestGoogleLogin:
         ):
             with pytest.raises(UserInactiveError):
                 await auth_service.google_login("code", "state", "http://cb")
+
+
+APPLE_CLAIMS = {
+    "sub": "001234.apple-subject",
+    "email": "apple@example.com",
+    "email_verified": "true",
+}
+
+
+def _verified_apple(claims: dict[str, Any] | None = None) -> Any:  # noqa: ANN401
+    """Patch Apple token verification to accept with `claims`."""
+    return patch(
+        "app.core.security.verify_apple_identity_token",
+        AsyncMock(return_value=APPLE_CLAIMS if claims is None else claims),
+    )
+
+
+@pytest.fixture
+def apple_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configure the native Apple flow."""
+    monkeypatch.setattr(
+        "app.services.auth_service.settings.APPLE_BUNDLE_ID", "com.example.app"
+    )
+
+
+@pytest.fixture
+def apple_web(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configure the Apple web flow."""
+    monkeypatch.setattr(
+        "app.services.auth_service.settings.APPLE_CLIENT_ID", "com.example.web"
+    )
+    monkeypatch.setattr(
+        "app.services.auth_service.settings.APPLE_PRIVATE_KEY", "test-private-key"
+    )
+
+
+class TestAppleNativeLogin:
+    """Tests for AuthService.apple_native_login."""
+
+    @pytest.mark.asyncio
+    async def test_not_configured(self, session: AsyncSession) -> None:
+        """Without a bundle ID the flow is unavailable, not a bad request."""
+        with pytest.raises(OAuthProviderUnavailableError):
+            await _auth_service(session).apple_native_login("token", "nonce")
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native")
+    async def test_new_user_is_registered_and_linked(
+        self, session: AsyncSession
+    ) -> None:
+        """A first Apple sign-in creates a verified account with Apple's name."""
+        auth_service = _auth_service(session)
+
+        with _verified_apple() as verify:
+            tokens = await auth_service.apple_native_login(
+                "token", "nonce", "Apple User"
+            )
+
+        verify.assert_awaited_once_with("token", "com.example.app", "nonce")
+        assert tokens.access_token
+        user = await auth_service.user_repository.get_by_email("apple@example.com")
+        assert user is not None
+        assert (user.full_name, user.is_verified) == ("Apple User", True)
+        link = await auth_service.oauth_account_repository.get_by_provider(
+            "apple", "001234.apple-subject"
+        )
+        assert link is not None
+        assert link.user_id == user.id
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native")
+    async def test_existing_account_is_linked_by_email(
+        self, session: AsyncSession
+    ) -> None:
+        """An account with the same email gets Apple linked to it."""
+        auth_service = _auth_service(session)
+        existing = await auth_service.register(
+            RegisterRequest(email="apple@example.com", password="password123")
+        )
+
+        with _verified_apple():
+            await auth_service.apple_native_login("token", "nonce")
+
+        link = await auth_service.oauth_account_repository.get_by_provider(
+            "apple", "001234.apple-subject"
+        )
+        assert link is not None
+        assert link.user_id == existing.id
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native")
+    async def test_verified_account_keeps_its_password_when_linked(
+        self, session: AsyncSession
+    ) -> None:
+        """Only an unproven address is neutralized, a verified one is left."""
+        auth_service = _auth_service(session)
+        existing = await auth_service.register(
+            RegisterRequest(email="apple@example.com", password="password123")
+        )
+        await auth_service.verify_user(
+            existing.id, crypto.hash_for_search("apple@example.com")
+        )
+        existing_version = existing.token_version
+
+        with _verified_apple():
+            await auth_service.apple_native_login("token", "nonce")
+
+        authenticated = await auth_service.authenticate(
+            "apple@example.com", "password123"
+        )
+        assert authenticated.token_version == existing_version
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native")
+    async def test_linked_identity_signs_in_without_an_email(
+        self, session: AsyncSession
+    ) -> None:
+        """A later token without an email still reaches the linked account."""
+        auth_service = _auth_service(session)
+        with _verified_apple():
+            await auth_service.apple_native_login("token", "nonce")
+
+        with _verified_apple({"sub": "001234.apple-subject"}):
+            tokens = await auth_service.apple_native_login("token", "nonce")
+
+        user = await auth_service.user_repository.get_by_email("apple@example.com")
+        assert user is not None
+        assert decode_token(tokens.access_token)["sub"] == str(user.id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native")
+    async def test_unlinked_identity_without_an_email_is_refused(
+        self, session: AsyncSession
+    ) -> None:
+        """No link and no email leaves nothing to sign in to."""
+        with _verified_apple({"sub": "001234.apple-subject"}):
+            with pytest.raises(AuthenticationError, match="No email"):
+                await _auth_service(session).apple_native_login("token", "nonce")
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native")
+    async def test_unverified_email_is_refused(self, session: AsyncSession) -> None:
+        """An email Apple has not verified cannot claim an account."""
+        claims = {**APPLE_CLAIMS, "email_verified": "false"}
+
+        with _verified_apple(claims):
+            with pytest.raises(AuthenticationError, match="not verified"):
+                await _auth_service(session).apple_native_login("token", "nonce")
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native")
+    async def test_invalid_token_is_an_authentication_error(
+        self, session: AsyncSession
+    ) -> None:
+        """A token that fails verification is a bad request, not an outage."""
+        with patch(
+            "app.core.security.verify_apple_identity_token",
+            AsyncMock(side_effect=InvalidTokenError("bad")),
+        ):
+            with pytest.raises(AuthenticationError) as raised:
+                await _auth_service(session).apple_native_login("token", "nonce")
+
+        assert not isinstance(raised.value, OAuthProviderUnavailableError)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native")
+    async def test_apple_unreachable_is_unavailable(
+        self, session: AsyncSession
+    ) -> None:
+        """Failing to fetch Apple's keys is surfaced as an outage."""
+        with patch(
+            "app.core.security.verify_apple_identity_token",
+            AsyncMock(side_effect=httpx.ConnectError("down")),
+        ):
+            with pytest.raises(OAuthProviderUnavailableError):
+                await _auth_service(session).apple_native_login("token", "nonce")
+
+
+class TestAppleWebLogin:
+    """Tests for AuthService.get_apple_auth_url and apple_login."""
+
+    @staticmethod
+    def _apple_token_endpoint(status_code: int = 200, body: Any = None) -> Any:  # noqa: ANN401
+        response = MagicMock()
+        response.status_code = status_code
+        response.json.return_value = {"id_token": "token"} if body is None else body
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock()
+        client.post = AsyncMock(return_value=response)
+        return patch("httpx.AsyncClient", MagicMock(return_value=client))
+
+    @staticmethod
+    def _state(redirect_uri: str | None = "https://app.example.com/cb") -> Any:  # noqa: ANN401
+        return patch(
+            "app.core.security.verify_apple_oauth_state",
+            AsyncMock(return_value=redirect_uri),
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_web")
+    async def test_auth_url(self, session: AsyncSession) -> None:
+        """The URL asks for a form post with the name and email."""
+        with patch(
+            "app.core.security.create_apple_oauth_state",
+            AsyncMock(return_value="state-token"),
+        ):
+            url = await _auth_service(session).get_apple_auth_url(
+                "https://app.example.com/cb"
+            )
+
+        assert url.startswith("https://appleid.apple.com/auth/authorize?")
+        assert "client_id=com.example.web" in url
+        assert "response_mode=form_post" in url
+        assert "scope=name+email" in url
+        assert "state=state-token" in url
+
+    @pytest.mark.asyncio
+    async def test_not_configured(self, session: AsyncSession) -> None:
+        """Without a Services ID and key both web steps are unavailable."""
+        auth_service = _auth_service(session)
+
+        with pytest.raises(OAuthProviderUnavailableError):
+            await auth_service.get_apple_auth_url("https://app.example.com/cb")
+        with pytest.raises(OAuthProviderUnavailableError):
+            await auth_service.apple_login(
+                "code", "state", "https://app.example.com/cb"
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_web")
+    @pytest.mark.parametrize(
+        "stored_redirect_uri",
+        [None, "https://elsewhere.example.com/cb"],
+        ids=["unknown state", "another redirect"],
+    )
+    async def test_state_must_match(
+        self, session: AsyncSession, stored_redirect_uri: str | None
+    ) -> None:
+        """A state that is unknown or bound elsewhere is refused."""
+        with self._state(stored_redirect_uri):
+            with pytest.raises(AuthenticationError):
+                await _auth_service(session).apple_login(
+                    "code", "state", "https://app.example.com/cb"
+                )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_web")
+    @pytest.mark.parametrize(
+        ("status_code", "body"),
+        [(400, {"error": "invalid_grant"}), (200, {})],
+        ids=["refused", "no identity token"],
+    )
+    async def test_failed_exchange_is_refused(
+        self, session: AsyncSession, status_code: int, body: dict[str, Any]
+    ) -> None:
+        """A refused code or an answer without a token signs nobody in."""
+        with (
+            self._state(),
+            self._apple_token_endpoint(status_code, body),
+            patch("app.core.security.create_apple_client_secret", return_value="s"),
+        ):
+            with pytest.raises(AuthenticationError) as raised:
+                await _auth_service(session).apple_login(
+                    "code", "state", "https://app.example.com/cb"
+                )
+
+        assert not isinstance(raised.value, OAuthProviderUnavailableError)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_web")
+    async def test_exchanged_token_is_verified_for_the_services_id(
+        self, session: AsyncSession
+    ) -> None:
+        """The web flow's token is checked against the Services ID."""
+        auth_service = _auth_service(session)
+
+        with (
+            self._state(),
+            self._apple_token_endpoint(),
+            patch("app.core.security.create_apple_client_secret", return_value="s"),
+            _verified_apple() as verify,
+        ):
+            tokens = await auth_service.apple_login(
+                "code", "state", "https://app.example.com/cb", "Web User"
+            )
+
+        verify.assert_awaited_once_with("token", "com.example.web", None)
+        assert tokens.access_token
+        user = await auth_service.user_repository.get_by_email("apple@example.com")
+        assert user is not None
+        assert user.full_name == "Web User"
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_web")
+    async def test_keeps_the_refresh_token_for_the_services_id(
+        self, session: AsyncSession
+    ) -> None:
+        """The token account deletion revokes is kept with its client."""
+        auth_service = _auth_service(session)
+
+        with (
+            self._state(),
+            self._apple_token_endpoint(
+                body={"id_token": "token", "refresh_token": "web-refresh"}
+            ),
+            patch("app.core.security.create_apple_client_secret", return_value="s"),
+            _verified_apple(),
+        ):
+            await auth_service.apple_login(
+                "code", "state", "https://app.example.com/cb"
+            )
+
+        link = await auth_service.oauth_account_repository.get_by_provider(
+            "apple", "001234.apple-subject"
+        )
+        assert link is not None
+        assert (link.refresh_token, link.refresh_token_client_id) == (
+            "web-refresh",
+            "com.example.web",
+        )
+
+
+@pytest.fixture
+def apple_native_with_key(monkeypatch: pytest.MonkeyPatch, apple_native: None) -> None:
+    """Configure the native Apple flow with a key to exchange codes with."""
+    monkeypatch.setattr(
+        "app.services.auth_service.settings.APPLE_PRIVATE_KEY", "test-private-key"
+    )
+
+
+class TestAppleNativeRefreshToken:
+    """The app's authorization code, exchanged for the token to revoke."""
+
+    @staticmethod
+    async def _link(auth_service: AuthService) -> Any:  # noqa: ANN401
+        return await auth_service.oauth_account_repository.get_by_provider(
+            "apple", "001234.apple-subject"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native_with_key")
+    async def test_the_code_is_exchanged_for_the_bundle_and_kept(
+        self, session: AsyncSession
+    ) -> None:
+        auth_service = _auth_service(session)
+
+        with (
+            TestAppleWebLogin._apple_token_endpoint(
+                body={"id_token": "exchanged", "refresh_token": "app-refresh"}
+            ) as client_class,
+            patch("app.core.security.create_apple_client_secret", return_value="s"),
+            _verified_apple(),
+        ):
+            await auth_service.apple_native_login(
+                "token", "nonce", authorization_code="code"
+            )
+
+        sent = client_class.return_value.post.call_args.kwargs["data"]
+        link = await self._link(auth_service)
+        assert sent["client_id"] == "com.example.app"
+        assert "redirect_uri" not in sent
+        assert (link.refresh_token, link.refresh_token_client_id) == (
+            "app-refresh",
+            "com.example.app",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native_with_key")
+    async def test_a_code_for_another_account_is_not_kept(
+        self, session: AsyncSession
+    ) -> None:
+        auth_service = _auth_service(session)
+
+        with (
+            TestAppleWebLogin._apple_token_endpoint(
+                body={"id_token": "exchanged", "refresh_token": "theirs"}
+            ),
+            patch("app.core.security.create_apple_client_secret", return_value="s"),
+            patch(
+                "app.core.security.verify_apple_identity_token",
+                AsyncMock(side_effect=[APPLE_CLAIMS, {"sub": "someone.else"}]),
+            ),
+        ):
+            tokens = await auth_service.apple_native_login(
+                "token", "nonce", authorization_code="code"
+            )
+
+        link = await self._link(auth_service)
+        assert tokens.access_token
+        assert link.refresh_token is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native_with_key")
+    async def test_a_refused_code_still_signs_in(self, session: AsyncSession) -> None:
+        auth_service = _auth_service(session)
+
+        with (
+            TestAppleWebLogin._apple_token_endpoint(400, {"error": "invalid_grant"}),
+            patch("app.core.security.create_apple_client_secret", return_value="s"),
+            _verified_apple(),
+        ):
+            tokens = await auth_service.apple_native_login(
+                "token", "nonce", authorization_code="code"
+            )
+
+        link = await self._link(auth_service)
+        assert tokens.access_token
+        assert link.refresh_token is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("apple_native")
+    async def test_without_a_key_the_code_is_not_exchanged(
+        self, session: AsyncSession
+    ) -> None:
+        auth_service = _auth_service(session)
+
+        with (
+            TestAppleWebLogin._apple_token_endpoint() as client_class,
+            _verified_apple(),
+        ):
+            await auth_service.apple_native_login(
+                "token", "nonce", authorization_code="code"
+            )
+
+        client_class.return_value.post.assert_not_called()
 
 
 class TestMagicLink:
@@ -1020,6 +2145,35 @@ class TestEmailTokens:
         assert call_kwargs["url_path"] == "/auth/verify-email"
         assert call_kwargs["template_name"] == "verification.html"
         assert call_kwargs["url_field_name"] == "verification_url"
+
+    @pytest.mark.asyncio
+    async def test_send_verification_email_with_a_change_waiting(
+        self, session: AsyncSession
+    ) -> None:
+        """The link goes to the new address, bound to it, and completes the change."""
+        auth_service = _auth_service(session)
+        user = await auth_service.register(
+            RegisterRequest(email="staying2@example.com", password="password123")
+        )
+        with system_context():
+            moving = await auth_service.user_repository.update(
+                user.id, {"pending_email": "moving@example.com"}
+            )
+        assert moving is not None
+
+        with (
+            patch(
+                "app.core.security.create_email_verification_token",
+                AsyncMock(return_value="verify-test-token"),
+            ) as create,
+            patch.object(auth_service, "_send_token_email", AsyncMock()) as mock_send,
+        ):
+            await auth_service.send_verification_email(moving)
+
+        create.assert_called_once_with(user.id, "moving@example.com")
+        call_kwargs = mock_send.call_args.kwargs
+        assert call_kwargs["recipient"] == "moving@example.com"
+        assert call_kwargs["template_name"] == "email_change.html"
 
     @pytest.mark.asyncio
     async def test_send_password_reset_email_user_exists(

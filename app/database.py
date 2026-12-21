@@ -8,8 +8,9 @@ Database routing:
     `ADDITIONAL_DATABASE_MODE` (``"additional"``, from the ``X-Database-Mode``
     header), the additional engine supplies the session. This enables
     preview/demo/staging database isolation without per-model flag columns.
-    Call ``get_additional_sync_session()`` for Alembic migrations on the
-    additional database.
+    Alembic builds its own engine in ``migrations/env.py`` from the settings,
+    so it migrates the additional database when ``POSTGRESQL_DATABASE`` names
+    it.
 
     The additional database engines are only created when
     ``settings.POSTGRESQL_ADDITIONAL_DATABASE`` is configured (non-empty), the
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from collections.abc import Generator
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
 from sqlalchemy import Engine
@@ -124,12 +126,16 @@ if ADDITIONAL_DATABASE_ENABLED:
     )
 
 
-async def get_async_session() -> AsyncGenerator[AsyncSession]:
-    """Get async database session for dependency injection.
+@asynccontextmanager
+async def session_scope() -> AsyncGenerator[AsyncSession]:
+    """Open a session that commits on success and rolls back on error.
 
     Routes to the additional database engine when ``database_mode_variable`` is set to
     ``ADDITIONAL_DATABASE_MODE`` (``"additional"``, e.g. from the ``X-Database-Mode``
     header middleware), otherwise routes to the main database engine.
+
+    For work that must give its pool connection back before it is done, such
+    as a WebSocket handler that looks a user up and then holds the socket open.
 
     Yields:
         AsyncSession instance for database operations.
@@ -156,6 +162,18 @@ async def get_async_session() -> AsyncGenerator[AsyncSession]:
             raise
         finally:
             await session.close()
+
+
+async def get_async_session() -> AsyncGenerator[AsyncSession]:
+    """Get async database session for dependency injection.
+
+    See `session_scope` for the routing and the commit and rollback rules.
+
+    Yields:
+        AsyncSession instance for database operations.
+    """
+    async with session_scope() as session:
+        yield session
 
 
 # Sync engine for Alembic migrations.
@@ -201,7 +219,8 @@ def get_sync_session() -> Generator[Session]:
         Sync Session instance for migrations.
 
     Note:
-        Only used by Alembic during migrations.
+        For scripts and tests that need a sync session. Alembic builds its
+        own engine in ``migrations/env.py``.
         Use async session in application code.
     """
     with sync_session_factory() as session:
@@ -220,7 +239,8 @@ def get_additional_sync_session() -> Generator[Session]:
         Sync Session instance for migrations.
 
     Note:
-        Only used by Alembic when targeting the additional database.
+        For scripts and tests that need a sync session on the additional
+        database. Alembic builds its own engine in ``migrations/env.py``.
 
     Raises:
         RuntimeError: If ``settings.POSTGRESQL_ADDITIONAL_DATABASE`` is not
@@ -248,9 +268,6 @@ async def init_db() -> None:
     Only the main database connection failure is fatal; additional
     database failures are logged as warnings so startup succeeds
     when the additional database has not been provisioned yet.
-
-    Note:
-        In production, use Alembic migrations instead of create_all.
     """
     logger.info("database_initializing", url=settings.POSTGRESQL_SERVER)
 
@@ -266,9 +283,11 @@ async def init_db() -> None:
                 "database_connected", label=label, url=settings.POSTGRESQL_SERVER
             )
         except Exception as e:
-            logger.error("database_connection_failed", label=label, error=str(e))
+            # The app's startup logs a main database failure with its stack
+            # trace, and a line here would send Sentry a second event for it.
             if label == "main":
                 raise
+            logger.warning("database_connection_failed", label=label, error=str(e))
 
 
 async def close_db() -> None:
@@ -304,6 +323,7 @@ async def create_tables() -> None:
     # Import all models to register them with SQLModel metadata.
     from app.models import api_key  # noqa: F401
     from app.models import audit_log  # noqa: F401
+    from app.models import device_token  # noqa: F401
     from app.models import feature_flag  # noqa: F401
     from app.models import graveyard  # noqa: F401
     from app.models import outbox  # noqa: F401
