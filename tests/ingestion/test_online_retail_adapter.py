@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -43,7 +44,7 @@ class TestOnlineRetailCSVAdapter:
         assert first.description == "WHITE HANGING HEART T-LIGHT HOLDER"
         assert first.quantity == 6
         assert first.unit_price == Decimal("2.55")
-        assert first.ordered_at == datetime(2010, 12, 1, 8, 26)
+        assert first.ordered_at == datetime(2010, 12, 1, 8, 26, tzinfo=UTC)
         assert first.customer_identifier == "17850"
         assert first.region_name == "United Kingdom"
         assert first.is_cancellation is False
@@ -145,7 +146,7 @@ class TestOnlineRetailCSVAdapter:
 
         records = list(OnlineRetailCSVAdapter(source, encoding="utf-8").fetch())
 
-        assert records[0].ordered_at == datetime(2010, 12, 1, 8, 26)
+        assert records[0].ordered_at == datetime(2010, 12, 1, 8, 26, tzinfo=UTC)
 
     def test_missing_file_raises(self, tmp_path: Path) -> None:
         """A missing source file should raise rather than yield nothing.

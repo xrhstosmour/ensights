@@ -9,6 +9,7 @@ merely written as if it were.
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -165,7 +166,7 @@ class TestSQLDataSourceAdapter:
         first = next(iter(adapter.fetch()))
 
         assert first.order_number == "SO-1"
-        assert first.ordered_at == datetime(2024, 1, 15, 10, 30)
+        assert first.ordered_at == datetime(2024, 1, 15, 10, 30, tzinfo=UTC)
         assert first.stock_code == "TEA-01"
         assert first.quantity == 3
         assert first.unit_price == Decimal("4.5")

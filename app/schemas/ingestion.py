@@ -8,11 +8,11 @@ is what the generality requirement of the thesis amounts to in practice.
 
 from __future__ import annotations
 
-from datetime import datetime
 from decimal import Decimal
 
 from pydantic import Field
 
+from app.core.moments import Moment
 from app.ingestion.base import CanonicalRecord
 from app.schemas.base import BaseSchema
 
@@ -37,7 +37,9 @@ class TransactionLineIn(BaseSchema):
         max_length=64,
         description="Transaction identifier in the merchant's own system.",
     )
-    ordered_at: datetime = Field(description="When the transaction took place.")
+    ordered_at: Moment = Field(
+        description="When the transaction took place. UTC when it has no offset."
+    )
     stock_code: str = Field(
         min_length=1,
         max_length=64,

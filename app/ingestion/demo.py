@@ -401,9 +401,9 @@ def _start_of_current_month() -> datetime:
     """First moment of the month the clock is currently in.
 
     Returns:
-        A naive UTC timestamp, matching how `ordered_at` is stored.
+        A UTC timestamp, matching how `ordered_at` is stored.
     """
-    now = datetime.now(UTC).replace(tzinfo=None)
+    now = datetime.now(UTC)
     return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 

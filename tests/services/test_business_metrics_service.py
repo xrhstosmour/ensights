@@ -486,7 +486,7 @@ class TestRfm:
 
         rows = {
             row["customer_identifier"]: row
-            for row in await service.rfm(reference=datetime(2011, 3, 15))
+            for row in await service.rfm(reference=datetime(2011, 3, 15, tzinfo=UTC))
         }
 
         # 44444 last bought at 2011-02-15 15:00, which is 27 whole days

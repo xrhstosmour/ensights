@@ -6,7 +6,6 @@ cohort retention and RFM. All are authenticated and tenant-scoped.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter
@@ -15,6 +14,7 @@ from fastapi import Query
 from fastapi import status
 
 from app.core.logging import get_logger
+from app.core.moments import Moment
 from app.dependencies import CurrentUser
 from app.dependencies import SessionDependency
 from app.schemas.business_metrics import CohortRetentionRow
@@ -29,10 +29,10 @@ router = APIRouter(prefix="/business-metrics", tags=["Business Metrics"])
 logger = get_logger("api.business_metrics")
 
 StartQuery = Annotated[
-    datetime | None, Query(description="Inclusive start of the reporting window.")
+    Moment | None, Query(description="Inclusive start of the reporting window.")
 ]
 EndQuery = Annotated[
-    datetime | None, Query(description="Exclusive end of the reporting window.")
+    Moment | None, Query(description="Exclusive end of the reporting window.")
 ]
 
 
@@ -223,7 +223,7 @@ async def rfm(
     session: SessionDependency,
     _current_user: CurrentUser,
     reference: Annotated[
-        datetime | None,
+        Moment | None,
         Query(
             description=(
                 "Date to measure recency against. Defaults to the latest order "

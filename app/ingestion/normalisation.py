@@ -15,6 +15,8 @@ from decimal import InvalidOperation
 from typing import TYPE_CHECKING
 from typing import Final
 
+from app.core.moments import as_utc
+
 if TYPE_CHECKING:
     from app.ingestion.base import CanonicalRecord
 
@@ -49,10 +51,11 @@ def parse_datetime(raw: object) -> datetime | None:
         raw: Timestamp from the source, already a datetime or as text.
 
     Returns:
-        The parsed datetime, or None when no known format matches.
+        The parsed datetime, read as UTC when it has no offset, or None when
+        no known format matches.
     """
     if isinstance(raw, datetime):
-        return raw
+        return as_utc(raw)
     if raw is None:
         return None
 
@@ -62,11 +65,11 @@ def parse_datetime(raw: object) -> datetime | None:
 
     for date_format in DATE_FORMATS:
         try:
-            return datetime.strptime(text, date_format)
+            return as_utc(datetime.strptime(text, date_format))
         except ValueError:
             continue
     try:
-        return datetime.fromisoformat(text)
+        return as_utc(datetime.fromisoformat(text))
     except ValueError:
         return None
 
