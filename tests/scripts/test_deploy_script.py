@@ -74,12 +74,13 @@ cd "$SERVER" && exec bash -c "$*"
 
 
 def _deploy_to_a_stubbed_server(
-    project: Path, failing: str = "nothing"
+    project: Path, *options: str, failing: str = "nothing"
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     """Deploy to a directory that stands in for the server.
 
     Args:
         project: The project directory holding the script.
+        *options: Passed to the script after the target and the address.
         failing: Part of the `docker` command that fails, or `backup`.
 
     Returns:
@@ -113,6 +114,7 @@ def _deploy_to_a_stubbed_server(
             str(project / "scripts" / "deploy.sh"),
             "deploy@server.example",
             "api.example.com",
+            *options,
         ],
         capture_output=True,
         text=True,
@@ -149,12 +151,90 @@ class TestDatabaseOnDeploy:
         self, project: Path, failing: str
     ) -> None:
         """Without a dump nothing is migrated, without the schema nothing starts."""
-        result, calls = _deploy_to_a_stubbed_server(project, failing)
+        result, calls = _deploy_to_a_stubbed_server(project, failing=failing)
         assert result.returncode != 0
         assert failing in calls
         assert "up -d --remove-orphans" not in calls
         if failing == "backup":
             assert "alembic" not in calls
+
+
+class TestAdditionalDatabaseOnDeploy:
+    """The database requests are routed to gets the schema the release expects."""
+
+    ADDITIONAL = "-e POSTGRESQL_DATABASE=archive app alembic upgrade head"
+
+    def test_it_is_migrated_after_the_main_one_before_the_release(
+        self, project: Path
+    ) -> None:
+        """New code would otherwise fail on every request routed to it."""
+        (project / ".env.production").write_text(
+            COMPLETE + 'POSTGRESQL_ADDITIONAL_DATABASE="archive"\n'
+        )
+        result, calls = _deploy_to_a_stubbed_server(project)
+        assert result.returncode == 0, result.stderr
+        main = calls.index("-T app alembic upgrade head")
+        additional = calls.index(self.ADDITIONAL)
+        assert main < additional < calls.index("up -d --remove-orphans")
+
+    def test_a_failure_leaves_the_running_release_alone(self, project: Path) -> None:
+        """A half migrated pair of databases must not get the new code."""
+        (project / ".env.production").write_text(
+            COMPLETE + "POSTGRESQL_ADDITIONAL_DATABASE=archive\n"
+        )
+        result, calls = _deploy_to_a_stubbed_server(project, failing=self.ADDITIONAL)
+        assert result.returncode != 0
+        assert self.ADDITIONAL in calls
+        assert "up -d --remove-orphans" not in calls
+
+    @pytest.mark.parametrize("setting", ["", "POSTGRESQL_ADDITIONAL_DATABASE=\n"])
+    def test_without_one_only_the_main_database_is_migrated(
+        self, project: Path, setting: str
+    ) -> None:
+        """An empty name would migrate whatever the driver falls back to."""
+        (project / ".env.production").write_text(COMPLETE + setting)
+        result, calls = _deploy_to_a_stubbed_server(project)
+        assert result.returncode == 0, result.stderr
+        assert calls.count("alembic upgrade head") == 1
+
+    def test_a_name_that_could_run_as_a_command_is_refused(self, project: Path) -> None:
+        """The name becomes part of the script the server runs."""
+        (project / ".env.production").write_text(
+            COMPLETE + "POSTGRESQL_ADDITIONAL_DATABASE=$(reboot)\n"
+        )
+        result = _deploy(project, "deploy@server.example", "app.example.com")
+        assert result.returncode == 1
+        assert "POSTGRESQL_ADDITIONAL_DATABASE" in result.stderr
+
+
+class TestFirstDeploy:
+    """The system tenant and the first superuser are created when asked for."""
+
+    def test_seeding_runs_between_the_migrations_and_the_release(
+        self, project: Path
+    ) -> None:
+        """The tables exist by then, and the first request finds a tenant."""
+        result, calls = _deploy_to_a_stubbed_server(project, "--seed")
+        assert result.returncode == 0, result.stderr
+        migrate = calls.index("alembic upgrade head")
+        seed = calls.index("python -m app.initial_data")
+        start = calls.index("up -d --remove-orphans")
+        assert migrate < seed < start
+
+    def test_an_ordinary_deploy_never_touches_accounts(self, project: Path) -> None:
+        """A superuser somebody removed does not come back with a release."""
+        result, calls = _deploy_to_a_stubbed_server(project)
+        assert result.returncode == 0, result.stderr
+        assert "app.initial_data" not in calls
+
+    def test_a_failed_seed_starts_nothing(self, project: Path) -> None:
+        """A server without its tenant would come up healthy and broken."""
+        result, calls = _deploy_to_a_stubbed_server(
+            project, "--seed", failing="app.initial_data"
+        )
+        assert result.returncode != 0
+        assert "app.initial_data" in calls
+        assert "up -d --remove-orphans" not in calls
 
 
 class TestDeployScript:

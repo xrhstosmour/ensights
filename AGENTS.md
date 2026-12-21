@@ -183,20 +183,31 @@ Deploy from your own machine:
 
 ```bash
 cp .env.example .env.production   # fill in production values, never commit it
-./scripts/deploy.sh deploy@203.0.113.10 api.example.com -p 2222 -i ~/.ssh/app_deploy
+./scripts/deploy.sh deploy@203.0.113.10 api.example.com -p 2222 -i ~/.ssh/app_deploy --seed
 ```
 
 It refuses placeholder or development settings, copies the project to
 `~/<project>` on the server without git history or local settings,
 writes `.env` there readable by the login user only, sets `APP_DOMAIN`,
-hashes the dashboard password, builds, dumps the database to `backups/`,
-applies the migrations to the main database, starts, and waits for every
-container to report healthy, then for `https://<domain>/api/v1/ready`. A
-failed dump or migration stops it with the old containers still running.
+hashes the dashboard password, builds, dumps the main database and
+`POSTGRESQL_ADDITIONAL_DATABASE` to `backups/`, applies the migrations to
+both, starts, and waits for every container to report healthy, then for
+`https://<domain>/api/v1/ready`. A failed dump or migration stops it with the
+old containers still running.
 With a domain, `Traefik` gets a `Let's Encrypt` certificate, point its
 DNS at the server first. With an IP address it runs on a self-signed
 certificate, for trying a server out only. Run it again to deploy a new
 version, issued certificates and the settings on the server are kept.
+
+Pass `--seed` on the first deploy only. It creates the system tenant and
+the `FIRST_SUPERUSER_*` account, and the `Metabase` role when its password is
+set. Every later deploy leaves accounts alone, so a superuser removed on
+purpose stays removed.
+
+The old containers serve on the new schema until the new ones are up, and
+after a rollback, so a migration has to work with the release before it. Add
+a column or table in one release, and drop or rename one only in the release
+after the code stopped using it.
 
 Day two, from the same machine, with the same `user@host`, `-p` and `-i`:
 
@@ -228,9 +239,9 @@ It adds `.github/workflows/deploy.yml`, which runs `deploy.sh` in a
 (`user@host`), `DEPLOY_DOMAIN`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS` (the
 server's line from `ssh-keyscan`) and `ENV_PRODUCTION` (the contents of
 `.env.production`) on it, and `DEPLOY_PORT` as a variable if SSH is not on
-22. Run the first deploy by hand, it creates the dashboard login and
-certificates, which later deploys from the workflow leave where the server
-keeps them. The job runs for `main` only, also when started by hand, and the
+22. Run the first deploy by hand with `--seed`, it creates the first
+superuser, the dashboard login and certificates, which later deploys from the
+workflow leave where the server keeps them. The job runs for `main` only, also when started by hand, and the
 environment should allow deployments from `main` only too. Add required
 reviewers to the environment to gate every deploy. When the project is nested
 in a larger repository, its environment is `<folder>-production` and its
@@ -247,13 +258,15 @@ user units of the login user, the steps are at the top of
 
 ## Backups
 
-`backup.sh` dumps the database to `backups/`, on the same disk as the
-database, so on its own it survives a bad migration and nothing else.
+`backup.sh` dumps the main database, and the additional one when it is set,
+to `backups/`, on the same disk as the database, so on its own it survives a bad migration and nothing else.
 `offsite_backup.sh` takes a fresh dump and has restic push it, with the
 storage volume when there is one, encrypted to a repository off the
 machine, configured in `deploy/backup.env`. `deploy/backup.timer` runs it
 nightly. `restore.sh` pulls a snapshot back and loads it into a new
-database beside the live one, never over it.
+database beside the live one, never over it, and
+`POSTGRESQL_DATABASE=<additional database> ./scripts/restore.sh` does the same
+for the additional one.
 
 Rehearse the restore on a throwaway machine on a schedule. A backup that
 has never been restored is a hope, not a backup. Keep a copy of
@@ -315,7 +328,7 @@ uv run celery -A app.celery_app beat --loglevel=info
 - **Multi-database routing**: An `X-Database-Mode` header sets a `contextvars.ContextVar`
   that `get_async_session()` reads to route requests to an additional PostgreSQL database.
   Unknown modes are rejected with 400. Alembic builds its own engine from the settings,
-  so migrate the additional database by naming it:
+  so `deploy.sh` migrates the additional database by naming it, and so do you locally:
   `POSTGRESQL_DATABASE=<additional database> uv run alembic upgrade head`. The additional database failure is non-fatal
   during startup so boot succeeds when it has not been provisioned yet.
 - **Structured logging**: `get_logger("module.name")` with `logger.info("event", key=value)`.

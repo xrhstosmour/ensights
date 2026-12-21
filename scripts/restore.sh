@@ -13,6 +13,9 @@ set -euo pipefail
 # named. It refuses a database that already exists, so it can never write
 # over the live one: switching the app to the restored database, by
 # changing POSTGRESQL_DATABASE, is a deliberate step of its own.
+#
+# The additional database has dumps of its own in the same snapshot. Name it
+# to restore it: POSTGRESQL_DATABASE=<additional database> ./scripts/restore.sh
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; NC='\033[0m'
 info()  { echo -e "${GREEN}[RESTORE]${NC} $(date '+%Y-%m-%d %H:%M:%S') $*"; }
@@ -75,7 +78,9 @@ docker run --rm \
     "${MOUNTS[@]}" \
     "$RESTIC_IMAGE" restore "$SNAPSHOT" --target /restore
 
-DUMP=$(find "$TARGET/backup/database" -name "${DATABASE_NAME}_*.sql.gz" | sort | tail -1)
+# The timestamp is matched by its exact length, or the newest dump of
+# `app_archive` would be loaded in place of the one of `app`.
+DUMP=$(find "$TARGET/backup/database" -name "${DATABASE_NAME}_????????_??????.sql.gz" | sort | tail -1)
 if [ -z "$DUMP" ]; then
     error "No dump of $DATABASE_NAME in the snapshot."
 fi
