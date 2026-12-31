@@ -132,4 +132,4 @@ fi
 open_when_ready &
 
 info "Starting API server, Ctrl+C stops it, containers keep running..."
-uv run fastapi dev app/main.py --host 0.0.0.0 --port "${API_PORT}"
+uv run uvicorn app.main:app --reload --host 0.0.0.0 --port "${API_PORT}"
