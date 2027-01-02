@@ -27,10 +27,11 @@ from typing import Any
 from uuid import UUID
 from uuid import uuid7
 
-from sqlalchemy import JSON
-from sqlalchemy import Index
-from sqlalchemy import delete
+from sqlmodel import JSON
+from sqlmodel import CheckConstraint
 from sqlmodel import Field
+from sqlmodel import Index
+from sqlmodel import delete
 from sqlmodel import select
 
 from app.core.tenant import get_current_tenant_id
@@ -55,6 +56,12 @@ class OutboxEvent(BaseModel, table=True):
     # get_pending(), which queries WHERE status = 'pending' ORDER BY created_at ASC.
     __table_args__ = (
         Index("ix_outbox_events_status_created_at", "status", "created_at"),
+        # A status outside these is an event nothing ever picks up again.
+        CheckConstraint(
+            "status IN ('pending', 'published', 'dead')",
+            name="ck_outbox_events_status",
+        ),
+        CheckConstraint("retry_count >= 0", name="ck_outbox_events_retry_count"),
     )
 
     event_type: str = Field(
@@ -170,14 +177,14 @@ class Outbox:
         periodic task could fetch and dispatch the same batch of events
         twice before either transaction commits.
         """
-        result = await self.session.execute(
+        result = await self.session.exec(
             select(OutboxEvent)
             .where(OutboxEvent.status == "pending")  # type: ignore[arg-type]
             .order_by(OutboxEvent.created_at.asc())  # type: ignore[attr-defined]
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
-        return list(result.scalars().all())
+        return list(result.all())
 
     async def purge_published(self, before: datetime, limit: int = 10_000) -> int:
         """Delete published events created before a cutoff, a chunk at a time.
@@ -203,7 +210,7 @@ class Outbox:
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
-        result = await self.session.execute(
+        result = await self.session.exec(
             delete(OutboxEvent).where(OutboxEvent.id.in_(chunk.scalar_subquery()))  # type: ignore[attr-defined]
         )
         return int(result.rowcount or 0)

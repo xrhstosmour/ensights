@@ -25,7 +25,7 @@ from app.services.analytics_service import InvalidReportingWindowError
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = get_logger("service.business_metrics")
 

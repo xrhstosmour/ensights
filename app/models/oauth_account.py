@@ -11,10 +11,10 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import UniqueConstraint
 from sqlalchemy.orm import relationship
 from sqlmodel import Field
 from sqlmodel import Relationship
+from sqlmodel import UniqueConstraint
 
 from app.core.encryption import EncryptedString
 from app.models.base import BaseModel
@@ -41,7 +41,6 @@ class OAuthAccount(BaseModel, table=True):
         user_id: FK to the owning user.
         provider: OAuth provider name (e.g. "google", "apple").
         provider_user_id: Subject/sub identifier from the provider.
-        provider_email: Email address returned by the provider.
         refresh_token: The provider's refresh token, kept to revoke the
             authorization when the account is deleted. Encrypted at rest.
         refresh_token_client_id: The client ID the refresh token was
@@ -65,7 +64,6 @@ class OAuthAccount(BaseModel, table=True):
 
     user_id: UUID = Field(
         nullable=False,
-        index=True,
         foreign_key="users.id",
     )
 
@@ -73,16 +71,10 @@ class OAuthAccount(BaseModel, table=True):
     provider: str = Field(
         nullable=False,
         max_length=50,
-        index=True,
     )
 
     provider_user_id: str = Field(
         nullable=False,
-        max_length=255,
-    )
-
-    provider_email: str | None = Field(
-        default=None,
         max_length=255,
     )
 

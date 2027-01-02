@@ -22,7 +22,7 @@ from app.repositories.base import BaseRepository
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlmodel.ext.asyncio.session import AsyncSession
 
 
 class RegionRepository(BaseRepository[Region]):

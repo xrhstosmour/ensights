@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import and_
 from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.logging import get_logger
 from app.models.oauth_account import OAuthAccount
@@ -59,15 +59,14 @@ class OAuthAccountRepository(BaseRepository[OAuthAccount]):
                 OAuthAccount.deleted_at.is_(None),  # type: ignore[union-attr]
             )
         )
-        result = await self.session.execute(query)
-        return result.scalar_one_or_none()
+        result = await self.session.exec(query)
+        return result.one_or_none()
 
     async def create_link(
         self,
         user_id: UUID,
         provider: str,
         provider_user_id: str,
-        provider_email: str | None = None,
         tenant_id: UUID | None = None,
     ) -> OAuthAccount:
         """Link an OAuth provider account to a local user.
@@ -76,7 +75,6 @@ class OAuthAccountRepository(BaseRepository[OAuthAccount]):
             user_id: UUID of the local user to link.
             provider: OAuth provider name (e.g. "google", "apple").
             provider_user_id: Subject/sub identifier from the provider.
-            provider_email: Email address returned by the provider.
             tenant_id: Tenant to assign the linked account to.
 
         Returns:
@@ -87,7 +85,6 @@ class OAuthAccountRepository(BaseRepository[OAuthAccount]):
                 "user_id": user_id,
                 "provider": provider,
                 "provider_user_id": provider_user_id,
-                "provider_email": provider_email,
                 "tenant_id": tenant_id,
             }
         )
@@ -107,5 +104,5 @@ class OAuthAccountRepository(BaseRepository[OAuthAccount]):
                 OAuthAccount.deleted_at.is_(None),  # type: ignore[union-attr]
             )
         )
-        result = await self.session.execute(query)
-        return list(result.scalars().all())
+        result = await self.session.exec(query)
+        return list(result.all())

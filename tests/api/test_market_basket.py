@@ -10,7 +10,7 @@ from uuid import uuid7
 import pytest
 from httpx import ASGITransport
 from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core import SYSTEM_TENANT_ID
 from app.core.security import create_access_token
