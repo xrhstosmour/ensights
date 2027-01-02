@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func
 from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.tenant import Tenant
 from app.repositories.base import BaseRepository
@@ -19,7 +18,7 @@ class TenantRepository(BaseRepository[Tenant]):
     def __init__(self, session: AsyncSession) -> None:
         super().__init__(session, Tenant)
 
-    def _apply_tenant_filter(self, query: Any) -> Any:  # noqa: ANN401
+    def _apply_tenant_filter[Q](self, query: Q) -> Q:
         """Tenant rows are not scoped by another tenant, no-op.
 
         `Tenant` inherits `BaseModel.tenant_id` for column-shape
@@ -32,13 +31,13 @@ class TenantRepository(BaseRepository[Tenant]):
 
     async def get_by_slug(self, slug: str) -> Tenant | None:
         """Get a tenant by its slug, ignoring soft-deleted rows."""
-        result = await self.session.execute(
+        result = await self.session.exec(
             select(Tenant).where(
                 Tenant.slug == slug,  # type: ignore[arg-type]
                 Tenant.deleted_at.is_(None),  # type: ignore[union-attr]
             )
         )
-        return result.scalar_one_or_none()
+        return result.one_or_none()
 
     async def slug_exists(self, slug: str, exclude_id: UUID | None = None) -> bool:
         """Check whether a slug is taken by a non-deleted tenant.
@@ -53,8 +52,8 @@ class TenantRepository(BaseRepository[Tenant]):
         )
         if exclude_id:
             query = query.where(Tenant.id != exclude_id)  # type: ignore[arg-type]
-        result = await self.session.execute(query)
-        return result.scalar_one_or_none() is not None
+        result = await self.session.exec(query)
+        return result.one_or_none() is not None
 
     async def list_tenants(
         self,
@@ -101,11 +100,11 @@ class TenantRepository(BaseRepository[Tenant]):
 
         query = query.offset(skip).limit(limit)
 
-        total_result = await self.session.execute(count_query)
-        total = total_result.scalar() or 0
+        total_result = await self.session.exec(count_query)
+        total = total_result.first() or 0
 
-        result = await self.session.execute(query)
-        tenants = list(result.scalars().all())
+        result = await self.session.exec(query)
+        tenants = list(result.all())
 
         return tenants, total
 

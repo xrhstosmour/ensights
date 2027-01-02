@@ -20,8 +20,8 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from sqlalchemy import Index
 from sqlmodel import Field
+from sqlmodel import Index
 
 from app.models.base import BaseModel
 
@@ -64,7 +64,6 @@ class DeviceToken(BaseModel, table=True):
 
     user_id: UUID = Field(
         nullable=False,
-        index=True,
         foreign_key="users.id",
     )
 

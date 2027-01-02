@@ -8,8 +8,8 @@ parent without touching the analytics layer.
 
 from __future__ import annotations
 
-from sqlalchemy import Index
 from sqlmodel import Field
+from sqlmodel import Index
 
 from app.models.base import BaseModel
 

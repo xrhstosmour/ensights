@@ -33,8 +33,8 @@ from typing import Any
 from pydantic import BaseModel
 from pydantic import Field
 from pydantic import field_validator
-from sqlalchemy import create_engine
-from sqlalchemy import text
+from sqlmodel import create_engine
+from sqlmodel import text
 
 from app.core.logging import get_logger
 from app.ingestion import normalisation

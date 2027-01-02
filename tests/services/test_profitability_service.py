@@ -6,7 +6,7 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.analysis.profitability import SCENARIO_DISCLAIMER
 from app.core import SYSTEM_TENANT_ID

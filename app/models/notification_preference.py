@@ -14,8 +14,8 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import UniqueConstraint
 from sqlmodel import Field
+from sqlmodel import UniqueConstraint
 
 from app.models.base import BaseModel
 
@@ -53,7 +53,6 @@ class NotificationPreference(BaseModel, table=True):
 
     user_id: UUID = Field(
         nullable=False,
-        index=True,
         foreign_key="users.id",
     )
     kind: str = Field(nullable=False, max_length=MAXIMUM_KIND_LENGTH)

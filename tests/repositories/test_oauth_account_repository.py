@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 # Imported only so the table is registered for `create_all`.
 from app.models.oauth_account import OAuthAccount  # noqa: F401
@@ -52,7 +52,6 @@ class TestOAuthAccountRepository:
             user_id=user.id,
             provider="google",
             provider_user_id="google-user-123",
-            provider_email="user@gmail.com",
             tenant_id=tenant.id,
         )
 
@@ -60,7 +59,6 @@ class TestOAuthAccountRepository:
         assert account.user_id == user.id
         assert account.provider == "google"
         assert account.provider_user_id == "google-user-123"
-        assert account.provider_email == "user@gmail.com"
         assert account.tenant_id == tenant.id
 
     @pytest.mark.anyio

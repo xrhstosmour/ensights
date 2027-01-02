@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.tenant import tenant_context
 from app.models.feature_flag import FeatureFlag
@@ -270,7 +270,10 @@ class TestFeatureFlagRepository:
             flag = await repo.create({"name": "reusable_name", "state": False})
             await repo.delete(flag.id, hard=False)
 
-        assert await repo.name_exists("reusable_name") is False
+            assert await repo.name_exists("reusable_name") is False
+            again = await repo.create({"name": "reusable_name", "state": True})
+
+        assert again.id != flag.id
 
     @pytest.mark.anyio
     async def test_tenant_scoping_on_list(self, session: AsyncSession) -> None:

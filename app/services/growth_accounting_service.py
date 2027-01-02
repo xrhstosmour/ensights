@@ -31,7 +31,7 @@ from app.repositories.base import TenantContextRequiredError
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = get_logger("service.growth_accounting")
 

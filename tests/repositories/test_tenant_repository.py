@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import text
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.tenant import Tenant
 from app.repositories.tenant_repository import TenantRepository
@@ -210,6 +210,8 @@ class TestTenantRepository:
         await repo.delete(tenant.id, hard=False)
 
         assert await repo.slug_exists("reusable-slug") is False
+        again = await repo.create_tenant(name="Reusable Org", slug="reusable-slug")
+        assert again.id != tenant.id
 
     @pytest.mark.anyio
     async def test_list_tenants_sorts_by_requested_column(

@@ -14,7 +14,7 @@ from uuid import UUID
 
 from jwt import ExpiredSignatureError
 from jwt import InvalidTokenError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core import SYSTEM_TENANT_ID
 from app.core.encryption import crypto
@@ -996,7 +996,6 @@ class AuthService:
                     user_id=user.id,
                     provider=provider,
                     provider_user_id=provider_user_id,
-                    provider_email=email,
                     tenant_id=user.tenant_id,
                 )
                 logger.info(f"{provider}_account_linked", user_id=str(user.id))
@@ -1016,7 +1015,6 @@ class AuthService:
                     user_id=user.id,
                     provider=provider,
                     provider_user_id=provider_user_id,
-                    provider_email=email,
                     tenant_id=user.tenant_id,
                 )
                 logger.info(f"{provider}_user_created", user_id=str(user.id))

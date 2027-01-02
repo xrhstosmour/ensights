@@ -31,7 +31,7 @@ from app.models.region import Region
 from app.repositories.base import TenantContextRequiredError
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlmodel.ext.asyncio.session import AsyncSession
 
 
 class BusinessMetricsRepository:

@@ -35,7 +35,7 @@ from app.models.region import Region
 from app.repositories.base import TenantContextRequiredError
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlmodel.ext.asyncio.session import AsyncSession
 
 # Price bands, in the dataset's currency units. Open-ended at the top so no
 # sale can fall outside the reported bands.

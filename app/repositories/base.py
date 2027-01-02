@@ -20,13 +20,13 @@ from typing import TypeVar
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import inspect
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapper
 from sqlmodel import SQLModel
 from sqlmodel import and_
 from sqlmodel import func
+from sqlmodel import inspect
 from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core import SYSTEM_TENANT_ID
 from app.core.encryption import crypto
@@ -111,7 +111,7 @@ class BaseRepository[T: SQLModel]:
     def _model_with_columns(self) -> ModelColumns:
         return cast(ModelColumns, self.model)
 
-    def _apply_tenant_filter(self, query) -> Any:  # noqa: ANN401
+    def _apply_tenant_filter[Q](self, query: Q) -> Q:
         """Apply tenant filter to query if model has tenant_id.
 
         For multi-tenant models, automatically filters to only return
@@ -144,7 +144,9 @@ class BaseRepository[T: SQLModel]:
         if tenant_id is not None:
             model_tenant_id = getattr(self.model, "tenant_id", None)
             if model_tenant_id is not None:
-                return query.where(model_tenant_id == tenant_id)
+                return query.where(  # type: ignore[attr-defined,no-any-return]
+                    model_tenant_id == tenant_id
+                )
             return query
 
         if is_system_access():
@@ -157,7 +159,9 @@ class BaseRepository[T: SQLModel]:
         )
         raise TenantContextRequiredError(message)
 
-    def _apply_soft_delete_filter(self, query, include_deleted: bool = False) -> Any:  # noqa: ANN401
+    def _apply_soft_delete_filter[Q](
+        self, query: Q, include_deleted: bool = False
+    ) -> Q:
         """Apply soft delete filter to query.
 
         Args:
@@ -173,7 +177,9 @@ class BaseRepository[T: SQLModel]:
         if hasattr(self.model, "deleted_at"):
             model_deleted_at = getattr(self.model, "deleted_at", None)
             if model_deleted_at is not None:
-                return query.where(model_deleted_at.is_(None))
+                return query.where(  # type: ignore[attr-defined,no-any-return]
+                    model_deleted_at.is_(None)
+                )
 
         return query
 
@@ -236,8 +242,8 @@ class BaseRepository[T: SQLModel]:
         query = self._apply_tenant_filter(query)
         query = self._apply_soft_delete_filter(query, include_deleted)
 
-        result = await self.session.execute(query)
-        return result.scalar_one_or_none()
+        result = await self.session.exec(query)
+        return result.one_or_none()
 
     #: Suffix on a filter key that inverts it, as in `{"id__not": [...]}`.
     NEGATION_SUFFIX = "__not"
@@ -349,13 +355,13 @@ class BaseRepository[T: SQLModel]:
         query = query.offset(skip).limit(limit)
 
         # Execute.
-        result = await self.session.execute(query)
+        result = await self.session.exec(query)
         rows = result.all()
-        records = [cast(T, row[0]) for row in rows]
+        records = [row[0] for row in rows]
 
         if rows:
             # The window function count rides along with every returned row.
-            total = cast(int, rows[0][1])
+            total = rows[0][1]
         else:
             # `skip` landed past the end (or zero matches): the window
             # function contributes no row, so fall back to a plain count.
@@ -364,8 +370,8 @@ class BaseRepository[T: SQLModel]:
             count_query = self._apply_soft_delete_filter(count_query, include_deleted)
             if filter_conditions:
                 count_query = count_query.where(and_(*filter_conditions))
-            count_result = await self.session.execute(count_query)
-            total = count_result.scalar() or 0
+            count_result = await self.session.exec(count_query)
+            total = count_result.first() or 0
 
         return records, total
 
@@ -486,5 +492,5 @@ class BaseRepository[T: SQLModel]:
         query = self._apply_tenant_filter(query)
         query = self._apply_soft_delete_filter(query)
 
-        result = await self.session.execute(query)
-        return (result.scalar() or 0) > 0
+        result = await self.session.exec(query)
+        return (result.first() or 0) > 0
