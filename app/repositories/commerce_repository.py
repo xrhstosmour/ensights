@@ -41,8 +41,8 @@ class RegionRepository(BaseRepository[Region]):
             The matching region, or None when it does not exist yet.
         """
         query = self._apply_tenant_filter(select(Region).where(Region.name == name))  # type: ignore[arg-type]
-        result = await self.session.execute(self._apply_soft_delete_filter(query))
-        return result.scalars().first()
+        result = await self.session.exec(self._apply_soft_delete_filter(query))
+        return result.first()
 
 
 class CustomerRepository(BaseRepository[Customer]):
@@ -63,8 +63,8 @@ class CustomerRepository(BaseRepository[Customer]):
         query = self._apply_tenant_filter(
             select(Customer).where(Customer.external_identifier == identifier)  # type: ignore[arg-type]
         )
-        result = await self.session.execute(self._apply_soft_delete_filter(query))
-        return result.scalars().first()
+        result = await self.session.exec(self._apply_soft_delete_filter(query))
+        return result.first()
 
 
 class ProductRepository(BaseRepository[Product]):
@@ -85,8 +85,8 @@ class ProductRepository(BaseRepository[Product]):
         query = self._apply_tenant_filter(
             select(Product).where(Product.stock_code == stock_code)  # type: ignore[arg-type]
         )
-        result = await self.session.execute(self._apply_soft_delete_filter(query))
-        return result.scalars().first()
+        result = await self.session.exec(self._apply_soft_delete_filter(query))
+        return result.first()
 
 
 class OrderRepository(BaseRepository[Order]):
@@ -107,8 +107,8 @@ class OrderRepository(BaseRepository[Order]):
         query = self._apply_tenant_filter(
             select(Order).where(Order.order_number == order_number)  # type: ignore[arg-type]
         )
-        result = await self.session.execute(self._apply_soft_delete_filter(query))
-        return result.scalars().first()
+        result = await self.session.exec(self._apply_soft_delete_filter(query))
+        return result.first()
 
 
 class OrderItemRepository(BaseRepository[OrderItem]):
@@ -129,8 +129,8 @@ class OrderItemRepository(BaseRepository[OrderItem]):
         query = self._apply_tenant_filter(
             select(OrderItem).where(OrderItem.order_id == order_id)  # type: ignore[arg-type]
         )
-        result = await self.session.execute(self._apply_soft_delete_filter(query))
-        return list(result.scalars().all())
+        result = await self.session.exec(self._apply_soft_delete_filter(query))
+        return list(result.all())
 
 
 class ProductReturnRepository(BaseRepository[ProductReturn]):
@@ -155,5 +155,5 @@ class ProductReturnRepository(BaseRepository[ProductReturn]):
                 ProductReturn.return_order_number == return_order_number
             )
         )
-        result = await self.session.execute(self._apply_soft_delete_filter(query))
-        return result.scalars().first()
+        result = await self.session.exec(self._apply_soft_delete_filter(query))
+        return result.first()

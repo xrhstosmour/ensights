@@ -57,10 +57,10 @@ async def seed() -> None:
     set_current_tenant_id(SYSTEM_TENANT_ID)
 
     async with async_session_factory() as session:
-        existing = await session.execute(
+        existing = await session.exec(
             select(func.count()).select_from(Order).where(Order.deleted_at.is_(None))  # type: ignore[attr-defined]
         )
-        order_count = existing.scalar_one()
+        order_count = existing.one()
 
         if order_count:
             logger.info(

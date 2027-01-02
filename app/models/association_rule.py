@@ -11,10 +11,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON
-from sqlalchemy import Column
-from sqlalchemy import Index
+from sqlmodel import JSON
+from sqlmodel import Column
 from sqlmodel import Field
+from sqlmodel import Index
 
 from app.models.base import BaseModel
 
