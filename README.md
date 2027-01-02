@@ -245,6 +245,8 @@ Full field-by-field rules are in
 - **Swagger UI**, [http://localhost:8000/try](http://localhost:8000/try):
   every endpoint below, with "Try it out". The same reference to read is at
   [http://localhost:8000/documentation](http://localhost:8000/documentation).
+  Both answer only to `ADMIN_ALLOWED_NETWORKS`, and a deployed server serves
+  them only with `SERVE_DOCUMENTATION=true`.
 - **Metabase**, URL printed by `demo.sh`: 12 SQL cards over the same facts the
   API reads, added by hand into 3 suggested dashboards (setup notes in
   [`metabase/README.md`](metabase/README.md)).
